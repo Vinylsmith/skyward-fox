@@ -20,6 +20,7 @@ pub mod ota;
 pub mod package;
 pub mod pull;
 pub mod pump;
+pub mod release;
 pub mod script;
 pub mod served;
 pub mod signature;

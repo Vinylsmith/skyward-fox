@@ -1045,6 +1045,9 @@ fn recovery() -> Result<()> {
                 }
                 Err(e) => skyward_sys::kmsg(&format!("an update of the ROM is cut off: {e:#}"))?,
             }
+            if let Err(e) = skyward_install::delta::say_release() {
+                skyward_sys::kmsg(&format!("the cache partition does not say which release this is: {e:#}"))?;
+            }
         }
         // The kernel starts the clock from the RTC, days after 1970 on these
         // phones; the screen and the files written still work without the
@@ -1415,10 +1418,11 @@ fn identify(path: &Path) -> Result<()> {
         }
         Package::Script => println!("a zip that installs itself with a script"),
         Package::Delta => {
-            let file = std::io::BufReader::new(std::fs::File::open(path)?);
-            let delta = skyward_delta::format::Delta::open(file, skyward_delta::sign::Trust::Anyone)?;
-            let (head, signed) = (&delta.head, if delta.signed { "signed" } else { "not signed" });
-            println!("a ROM update that holds only what changed, for {}: from {} to {}, {signed}", head.device, head.from, head.to);
+            let open = || Ok(std::io::BufReader::new(std::fs::File::open(path)?));
+            for delta in skyward_delta::format::Delta::all(open, skyward_delta::sign::Trust::Anyone)? {
+                let (head, signed) = (&delta.head, if delta.signed { "signed" } else { "not signed" });
+                println!("a ROM update that holds only what changed, for {}: from {} to {}, {signed}", head.device, head.from, head.to);
+            }
         }
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);

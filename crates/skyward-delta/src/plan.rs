@@ -9,7 +9,7 @@
 //! and a step in every read across it, so where there are too many, the
 //! shortest stretches are copied to lie next to their neighbours.
 
-use crate::format::{Head, Run, Span};
+use crate::format::{Head, Run, Span, Sum};
 use crate::view::{extents, push, spans, within};
 use crate::BLOCK;
 use anyhow::{ensure, Context, Result};
@@ -53,10 +53,39 @@ pub struct Plan {
     pub brought: Vec<Span>,
     /// Blocks copied: from where, and to where.
     pub copies: Vec<(u64, Span)>,
-    /// Where the new image of each partition outside super waits, and where
-    /// what it takes the place of is kept.
-    pub waiting: Vec<Vec<Span>>,
-    pub kept: Vec<Vec<Span>>,
+    /// The partitions outside super that get another image, from this update
+    /// or one before it.
+    pub images: Vec<Outside>,
+}
+
+/// A partition outside super that gets another image.
+#[derive(Debug, Clone)]
+pub struct Outside {
+    pub name: String,
+    pub sha256: Sum,
+    /// Where in super the new image waits, and where what it takes the
+    /// place of is kept.
+    pub waiting: Vec<Span>,
+    pub kept: Vec<Span>,
+}
+
+/// What super holds that the metadata an update is planned with does not
+/// tell of: where several go in one after the other, and only the last is
+/// switched to, the ROM that is still installed and what waits by then.
+#[derive(Default)]
+pub struct Aside {
+    pub installed: Vec<Span>,
+    pub images: Vec<Outside>,
+}
+
+impl Aside {
+    fn spans(&self) -> impl Iterator<Item = &Span> {
+        self.installed.iter().chain(self.images.iter().flat_map(|i| i.waiting.iter().chain(&i.kept)))
+    }
+}
+
+fn blocks(spans: &[Span]) -> u64 {
+    spans.iter().map(|s| s.1).sum()
 }
 
 #[derive(Clone, Copy)]
@@ -96,8 +125,8 @@ impl Free {
     }
 }
 
-/// The free regions of super as `md` has it, smallest first.
-fn free(md: &Metadata) -> Result<Vec<Span>> {
+/// The free regions of super as `md` and `aside` have it, smallest first.
+fn free(md: &Metadata, aside: &Aside) -> Result<Vec<Span>> {
     let device = &md.block_devices[0];
     let mut used = Vec::new();
     for partition in &md.partitions {
@@ -106,11 +135,18 @@ fn free(md: &Metadata) -> Result<Vec<Span>> {
     used.sort_unstable_by_key(|s| s.0);
     let last = device.size / BLOCK;
     let mut at = (device.first_logical_sector * SECTOR_SIZE).div_ceil(BLOCK);
+    let mut end = at;
+    for span in &used {
+        ensure!(span.0 >= end && span.end() <= last, "blocks {} to {} of super are used twice, or not its own", span.0, span.end());
+        end = span.end();
+    }
+    // The ROMs share most of their blocks.
+    used.extend(aside.spans());
+    used.sort_unstable_by_key(|s| s.0);
     let mut free = Vec::new();
     for span in used.into_iter().chain([Span(last, 0)]) {
-        ensure!(span.0 >= at && span.end() <= last, "blocks {} to {} of super are used twice, or not its own", span.0, span.end());
-        push(&mut free, Span(at, span.0 - at));
-        at = span.end();
+        push(&mut free, Span(at, span.0.saturating_sub(at)));
+        at = at.max(span.end());
     }
     free.sort_by_key(|s| (s.1, std::cmp::Reverse(s.0)));
     Ok(free)
@@ -133,10 +169,10 @@ fn known(md: &Metadata, head: &Head) -> Result<()> {
 }
 
 impl Plan {
-    pub fn new(md: &Metadata, head: &Head) -> Result<Plan> {
+    pub fn new(md: &Metadata, head: &Head, aside: &Aside) -> Result<Plan> {
         let before = Metadata { damaged: Vec::new(), ..md.clone() };
         known(&before, head)?;
-        let free = free(&before)?;
+        let free = free(&before, aside)?;
         let mut partitions = pieces(&before, head)?;
 
         // Those that stay, shortest first, and what copying the first of
@@ -153,13 +189,15 @@ impl Plan {
         let moved: u64 = partitions.iter().flatten().filter(|p| !matches!(p.from, From::Stays(..))).map(|p| p.blocks).sum();
         let raw: u64 = head.raw.iter().map(|r| r.blocks).sum();
         let room: u64 = free.iter().map(|s| s.1).sum();
-        let least = moved + 2 * raw;
+        // What an earlier update found in a partition's place is kept already.
+        let found: u64 = head.raw.iter().filter(|r| !keeps(&aside.images, &r.name, r.blocks)).map(|r| r.blocks).sum();
+        let least = moved + raw + found;
         ensure!(least <= room, Refused::NoRoom { needed: least, free: room });
 
         // The more is copied, the fewer extents there are; as few copies as
         // do are made.
         let most = needed.partition_point(|n| least + n <= room) - 1;
-        let build = |copied: usize| build(&before, head, &partitions, copied, Free { regions: free.clone() });
+        let build = |copied: usize| build(&before, head, aside, &partitions, copied, Free { regions: free.clone() });
         let fits = |plan: &Plan| skyward_lp::to_bytes(&plan.after).is_ok();
         let count = |plan: &Plan| plan.after.partitions.iter().map(|p| p.extents.len()).sum::<usize>();
         let fewest = |good: &dyn Fn(&Plan) -> bool| -> Option<Plan> {
@@ -238,10 +276,16 @@ fn pieces(before: &Metadata, head: &Head) -> Result<Vec<Vec<Piece>>> {
     Ok(split.into_iter().map(|p| p.concat()).collect())
 }
 
+/// Whether `images` has room for `blocks` blocks of what is in the partition
+/// `name` now.
+fn keeps(images: &[Outside], name: &str, needed: u64) -> bool {
+    images.iter().any(|i| i.name == name && blocks(&i.kept) >= needed)
+}
+
 /// The plan in which the `copied` shortest pieces that could stay do not.
-fn build(before: &Metadata, head: &Head, partitions: &[Vec<Piece>], copied: usize, mut free: Free) -> Plan {
+fn build(before: &Metadata, head: &Head, aside: &Aside, partitions: &[Vec<Piece>], copied: usize, mut free: Free) -> Plan {
     let mut plan =
-        Plan { before: before.clone(), after: before.clone(), brought: Vec::new(), copies: Vec::new(), waiting: Vec::new(), kept: Vec::new() };
+        Plan { before: before.clone(), after: before.clone(), brought: Vec::new(), copies: Vec::new(), images: aside.images.clone() };
     for (new, pieces) in head.new.iter().zip(partitions) {
         let mut made_of = Vec::new();
         for piece in pieces {
@@ -271,8 +315,14 @@ fn build(before: &Metadata, head: &Head, partitions: &[Vec<Piece>], copied: usiz
     for raw in &head.raw {
         let waiting = free.take(raw.blocks);
         waiting.iter().for_each(|span| push(&mut plan.brought, *span));
-        plan.waiting.push(waiting);
-        plan.kept.push(free.take(raw.blocks));
+        let kept = (!keeps(&plan.images, &raw.name, raw.blocks)).then(|| free.take(raw.blocks));
+        match plan.images.iter_mut().find(|i| i.name == raw.name) {
+            Some(image) => {
+                (image.sha256, image.waiting) = (raw.sha256, waiting);
+                image.kept = kept.unwrap_or(std::mem::take(&mut image.kept));
+            }
+            None => plan.images.push(Outside { name: raw.name.clone(), sha256: raw.sha256, waiting, kept: kept.unwrap_or_default() }),
+        }
     }
     plan
 }

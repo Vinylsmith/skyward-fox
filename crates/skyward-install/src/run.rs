@@ -655,7 +655,8 @@ fn install_served<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: 
     }
 }
 
-/// Turn the installed ROM into the one the update being served is for, once
+/// Turn the installed ROM into the one the update being served is for, or
+/// the last of several that follow one another, once
 /// the user agrees, or at once where the system asked for it. The installed
 /// ROM stays whole in super until the new one is, read back; a restart in
 /// the switch from one to the other brings the phone back here, where
@@ -675,9 +676,9 @@ fn install_delta(ctx: &mut Context) -> Result<Done> {
     // at the screen where the system asks for it.
     let config = skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG))?;
     let keys = config.rom_updates.iter().map(|k| Key::from_base64(&k.p256, &k.ml_dsa_87)).collect::<Result<Vec<_>>>()?;
-    let file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the update")?);
-    let mut delta = match Delta::open(file, Trust::Signed(&keys)) {
-        Ok(delta) => delta,
+    let open = || Ok(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the update")?));
+    let mut deltas = match Delta::all(open, Trust::Signed(&keys)) {
+        Ok(deltas) => deltas,
         Err(e) => match e.downcast::<Untrusted>() {
             Ok(why) => {
                 let _ = kmsg(&format!("install: {why}"));
@@ -686,22 +687,36 @@ fn install_delta(ctx: &mut Context) -> Result<Done> {
             Err(e) => return Err(e.context("read the update")),
         },
     };
-    let _ = kmsg(&format!("install: from {} to {}, for {}", delta.head.from, delta.head.to, delta.head.device));
-    if delta.head.device != config.device.codename {
-        return refused(Refusal::OtherDevice(delta.head.device.clone()));
+    let heads: Vec<_> = deltas.iter().map(|d| &d.head).collect();
+    for head in &heads {
+        let _ = kmsg(&format!("install: from {} to {}, for {}", head.from, head.to, head.device));
+        if head.device != config.device.codename {
+            return refused(Refusal::OtherDevice(head.device.clone()));
+        }
     }
-    let version = delta.head.to.clone();
     let phone = crate::delta::phone()?;
-    if let Err(e) = apply::check(&phone, &delta.head) {
-        let _ = kmsg(&format!("install: {e:#}"));
-        return match e.downcast()? {
-            // Asked for again after a restart cut it off, which the
-            // recovery ended as it started.
-            Refused::Installed if ctx.origin == (Origin::Asked { retry: true }) => Ok(Done::Decided(Outcome::Updated { version })),
-            Refused::Installed => refused(Refusal::SameRom),
-            Refused::OtherRom(_) => refused(Refusal::OtherRom),
-            Refused::NoRoom { .. } | Refused::Pieces(_) => refused(Refusal::NoSuperRoom),
-        };
+    // Where super has no room for all of them at once, the phone gets as far
+    // as it does, and the system asks for the rest once it has started.
+    let count = match apply::fitting(&phone, &heads) {
+        Ok(count) => count,
+        Err(e) => {
+            let _ = kmsg(&format!("install: {e:#}"));
+            return match e.downcast()? {
+                // Asked for again after a restart cut it off, which the
+                // recovery ended as it started.
+                Refused::Installed if ctx.origin == (Origin::Asked { retry: true }) => {
+                    let version = heads.last().map(|h| h.to.clone()).unwrap_or_default();
+                    Ok(Done::Decided(Outcome::Updated { version }))
+                }
+                Refused::Installed => refused(Refusal::SameRom),
+                Refused::OtherRom(_) => refused(Refusal::OtherRom),
+                Refused::NoRoom { .. } | Refused::Pieces(_) => refused(Refusal::NoSuperRoom),
+            };
+        }
+    };
+    let version = heads[count - 1].to.clone();
+    if count < heads.len() {
+        let _ = kmsg(&format!("install: super has room for the first {count} of {} updates at once, to {version}", heads.len()));
     }
     // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
@@ -732,7 +747,7 @@ fn install_delta(ctx: &mut Context) -> Result<Done> {
         }
     };
     let started = Instant::now();
-    match apply::install(&phone, &mut delta, &tell) {
+    match apply::install(&phone, &mut deltas[..count], &tell) {
         Ok(report) => {
             let _ = kmsg(&format!("install: the ROM is {version} now, after {:.1} s: {report:?}", started.elapsed().as_secs_f64()));
             Ok(Done::Decided(Outcome::Updated { version }))

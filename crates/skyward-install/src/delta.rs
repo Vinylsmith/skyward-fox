@@ -2,7 +2,7 @@
 //! what [`skyward_delta`] needs of the phone, and what the recovery does
 //! about a switch from one ROM to the other that was cut off.
 
-use crate::CACHE_POINT;
+use crate::{release, CACHE_POINT};
 use anyhow::{bail, ensure, Context, Result};
 use skyward_block::{fstab, guard, mount, BY_NAME};
 use skyward_delta::apply::{self, Ended};
@@ -166,4 +166,23 @@ pub fn undo(tell: &(dyn Fn(u64, u64) + Sync)) -> Result<String> {
         },
         Err(why) => Err(why),
     }
+}
+
+/// Have the cache partition say which release this is, where the ramdisk
+/// does. It is written only when it said another.
+pub fn say_release() -> Result<()> {
+    let ours = Path::new("/").join(skyward_config::ramdisk::RELEASE);
+    let ours = match fs::read_to_string(&ours) {
+        Ok(release) => release.trim().to_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", ours.display())),
+    };
+    let to = Path::new(CACHE_POINT).join(release::FILE);
+    if guard::writes_allowed("saying which release this is").is_err() || !cache_mounted()? || release::says(&to, &ours) {
+        return Ok(());
+    }
+    crate::cache_writable()?;
+    let said = release::say(&to, &ours);
+    let closed = mount::remount_writable(Path::new(CACHE_POINT), false);
+    said.and(closed)
 }

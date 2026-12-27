@@ -72,7 +72,8 @@ enum What {
     /// Lay a ROM out in a file as large as the phone's super, and its other
     /// images in files beside it.
     Lay { rom: PathBuf, phone: PathBuf },
-    /// Install an update on what `lay` made.
+    /// Install an update on what `lay` made, or several at once: the files of
+    /// updates put one after the other are a file of all of them.
     Install {
         phone: PathBuf,
         update: PathBuf,
@@ -220,8 +221,8 @@ fn main() -> Result<()> {
             eprintln!("  {}%", done * 100 / total.max(1));
         }
     };
-    let update = |path: &Path, trust: Trust| -> Result<_> {
-        Delta::open(BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?), trust)
+    let updates = |path: &Path, trust: Trust| -> Result<_> {
+        Delta::all(|| Ok(BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?)), trust)
     };
     match Args::parse().what {
         What::Make { old, new, update, work, level } => {
@@ -242,18 +243,20 @@ fn main() -> Result<()> {
             println!("[[rom_updates]]\np256 = \"{p256}\"\nml_dsa_87 = \"{ml_dsa}\"");
         }
         What::Verify { update: path, public } => {
-            let mut delta = update(&path, Trust::Signed(&[public.key()?]))?;
-            delta.prove(|_| {})?;
-            println!("{} is signed with these keys, and whole", delta.name);
+            for mut delta in updates(&path, Trust::Signed(&[public.key()?]))? {
+                delta.prove(|_| {})?;
+                println!("{} is signed with these keys, and whole", delta.name);
+            }
         }
         What::Show { update: path } => {
-            let delta = update(&path, Trust::Anyone)?;
-            show(delta.name, &delta.head);
-            println!("  {}", if delta.signed { "signed; `verify` says whether with your keys" } else { "not signed" });
+            for delta in updates(&path, Trust::Anyone)? {
+                show(delta.name, &delta.head);
+                println!("  {}", if delta.signed { "signed; `verify` says whether with your keys" } else { "not signed" });
+            }
         }
         What::Lay { rom, phone } => lay(&rom, &phone)?,
         What::Install { phone: dir, update: path, name } => {
-            let report = apply::install(&phone(&dir)?, &mut update(&path, name.map_or(Trust::Anyone, Trust::Named))?, &tell)?;
+            let report = apply::install(&phone(&dir)?, &mut updates(&path, name.map_or(Trust::Anyone, Trust::Named))?, &tell)?;
             println!(
                 "{} installed: {:.1} MB stayed, {:.1} came, {:.1} copied, {:.1} made; {} extents",
                 report.version,

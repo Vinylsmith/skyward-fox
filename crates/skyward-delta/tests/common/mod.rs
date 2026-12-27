@@ -321,6 +321,15 @@ impl Fake {
         Fake { power, super_device, raw, note: Mutex::default(), held: Mutex::default() }
     }
 
+    /// Make the partition `name`, outside super, hold `blocks` blocks.
+    pub fn widen(&mut self, name: &str, blocks: usize) {
+        let mut bytes = self.raw[name].bytes();
+        while bytes.len() < blocks * BLOCK as usize {
+            bytes.extend(block(77));
+        }
+        self.raw.insert(name.into(), Disk::new(bytes, &self.power));
+    }
+
     pub fn cut_after(&self, writes: u64) {
         *self.power.0.lock().unwrap() = (writes, false);
     }
@@ -365,9 +374,9 @@ impl Fake {
             md.partition(&image.name).unwrap().bytes() == image.blocks * BLOCK
                 && view.sum(&image.holes, &|_| {}).unwrap() == image.view().sum(&image.holes, &|_| {}).unwrap()
         }) && rom.raw.iter().all(|image| {
-            let mut bytes = read(image);
-            bytes.extend(block(77));
-            self.raw[&image.name].bytes() == bytes
+            let holds = self.raw[&image.name].bytes();
+            let ours = (image.blocks * BLOCK) as usize;
+            holds.starts_with(&read(image)) && holds.len() > ours && holds[ours..].chunks(BLOCK as usize).all(|b| b == block(77))
         })
     }
 }

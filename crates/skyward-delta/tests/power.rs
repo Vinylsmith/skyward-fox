@@ -36,7 +36,7 @@ fn update(old: &Rom, new: &Rom) -> Vec<u8> {
 }
 
 fn put(phone: &Fake, update: &[u8]) -> anyhow::Result<()> {
-    install(phone, &mut Delta::open(Cursor::new(update), Trust::Anyone)?, &|_, _| {}).map(|_| ())
+    install(phone, &mut Delta::all(|| Ok(Cursor::new(update)), Trust::Anyone)?, &|_, _| {}).map(|_| ())
 }
 
 /// Start the phone as often as it takes to come through, the power going
@@ -151,6 +151,30 @@ fn an_update_over_an_update_cut_off_anywhere_leaves_one_of_the_two() {
             assert_eq!(undo(&phone, &|_, _| {}).unwrap(), version);
             assert!(phone.has(if version == "1" { &first } else { &second }));
         }
+    });
+}
+
+#[test]
+fn updates_that_go_in_as_one_cut_off_anywhere_leave_the_first_rom_or_the_last() {
+    let (first, second) = builds();
+    let ids: Vec<u64> = (1..=30).chain(505..512).chain(61..=130).chain(800..820).collect();
+    let third = rom(
+        "3",
+        vec![checked("system", &ids, b"five", 2), checked("vendor", &(210..230).collect::<Vec<_>>(), b"six", 0), plain("odm", &[302])],
+        vec![plain("dtbo", &[902, 901]), plain("boot", &[910, 921, 922, 914])],
+        2 * SUPER,
+    );
+    let larger = |rom: Rom| Rom { empty: third.empty.clone(), ..rom };
+    let (first, second) = (larger(first), larger(second));
+    let both = [update(&first, &second), update(&second, &third)].concat();
+    everywhere(&first, &third, &|| Fake::new(&first), &|phone| put(phone, &both), &|phone| {
+        match put(&phone, &both) {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.downcast_ref(), Some(&Refused::Installed), "{e:#}"),
+        }
+        assert!(phone.has(&third) && !phone.held());
+        assert_eq!(undo(&phone, &|_, _| {}).unwrap(), "1");
+        assert!(phone.has(&first));
     });
 }
 

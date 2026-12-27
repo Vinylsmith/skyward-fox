@@ -19,6 +19,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 pub const MAGIC: &[u8; 8] = b"SKYDELTA";
 const VERSION: u32 = 2;
 
+/// The most updates a file holds, one after the other.
+const UPDATES_MOST: usize = 64;
+
 /// How long what comes before the head is.
 const BEFORE_HEAD: usize = 56 + SIGNATURES_MOST;
 
@@ -346,9 +349,34 @@ pub struct Delta<R> {
     /// Whether it has signatures, whoever's they are.
     pub signed: bool,
     next: usize,
+    /// Whether the file ends with it.
+    last: bool,
 }
 
 impl<R: Read + Seek> Delta<R> {
+    /// Every update in the file that `open` opens, once for each: the files
+    /// of updates put one after the other are a file of all of them. `trust`
+    /// has to vouch for each by itself.
+    pub fn all(open: impl Fn() -> Result<R>, trust: Trust) -> Result<Vec<Delta<R>>> {
+        let mut all = Vec::new();
+        let mut start = 0;
+        loop {
+            ensure!(all.len() < UPDATES_MOST, "the file holds more than {UPDATES_MOST} updates");
+            let mut from = open()?;
+            let size = from.seek(SeekFrom::End(0))?;
+            from.seek(SeekFrom::Start(start))?;
+            let mut delta = Delta::open(from, trust)?;
+            start = delta.from.stream_position()? + delta.head.chunks.iter().map(|c| c.stored).sum::<u64>();
+            // One cut short is the last, too, and reading it tells.
+            delta.last = start >= size;
+            let last = delta.last;
+            all.push(delta);
+            if last {
+                return Ok(all);
+            }
+        }
+    }
+
     /// Read every chunk and hold it against its SHA-256, then go back to
     /// the first: a file that is damaged anywhere is known to be before
     /// any of it is used.
@@ -364,7 +392,7 @@ impl<R: Read + Seek> Delta<R> {
 }
 
 impl<R: Read> Delta<R> {
-    /// Read the head of the update `from` holds, once `trust` has been
+    /// Read the head of the one update `from` holds, once `trust` has been
     /// found to vouch for it: an error that is a [`sign::Untrusted`] says
     /// nobody does.
     pub fn open(mut from: R, trust: Trust) -> Result<Delta<R>> {
@@ -382,15 +410,15 @@ impl<R: Read> Delta<R> {
         ensure!(head.len() == raw, "the head is {} bytes long and says {raw}", head.len());
         let head: Head = serde_json::from_slice(&head).context("read the head")?;
         head.check().context("the head does not fit together")?;
-        Ok(Delta { from, head, name, signed: !before.signatures.is_empty(), next: 0 })
+        Ok(Delta { from, head, name, signed: !before.signatures.is_empty(), next: 0, last: true })
     }
 
     /// The next chunk's blocks, held against their SHA-256; none past the
-    /// last, where the file has to end.
+    /// last, where the file has to end unless another update follows.
     pub fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
         let index = self.next;
         let Some(chunk) = self.head.chunks.get(index) else {
-            ensure!(self.from.read(&mut [0])? == 0, "the file goes on past its last chunk");
+            ensure!(!self.last || self.from.read(&mut [0])? == 0, "the file goes on past its last chunk");
             return Ok(None);
         };
         let mut stored = vec![0; chunk.stored as usize];
@@ -518,5 +546,32 @@ pub(crate) mod tests {
         }
         file.push(0);
         assert!(read(&file, name).is_err(), "a byte too many");
+    }
+
+    #[test]
+    fn updates_one_after_the_other_are_read_each_by_itself() {
+        let one = file().0;
+        let read = |file: &[u8]| -> Result<Vec<Vec<u8>>> {
+            let all = Delta::all(|| Ok(std::io::Cursor::new(file)), Trust::Anyone)?;
+            all.into_iter()
+                .map(|mut delta| {
+                    delta.prove(|_| {})?;
+                    let mut blocks = Vec::new();
+                    while let Some(chunk) = delta.chunk()? {
+                        blocks.extend(chunk);
+                    }
+                    Ok(blocks)
+                })
+                .collect()
+        };
+        for count in 1..=3 {
+            assert_eq!(read(&one.repeat(count)).unwrap(), vec![blocks(); count]);
+        }
+        let three = one.repeat(3);
+        for cut in [1, 9, one.len() - 1, one.len() + 1, 2 * one.len() - 1] {
+            assert!(read(&three[..three.len() - cut]).is_err(), "{cut} bytes short");
+        }
+        assert!(read(&[&three[..], &[0]].concat()).is_err(), "a byte too many");
+        assert!(read(&one.repeat(UPDATES_MOST + 1)).is_err());
     }
 }

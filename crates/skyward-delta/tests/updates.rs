@@ -3,10 +3,10 @@
 mod common;
 
 use common::{block, checked, plain, read, rom, Fake, Random};
-use skyward_delta::apply::{check, finish, install, previous, undo, Ended};
+use skyward_delta::apply::{check, finish, fitting, install, previous, undo, Ended};
 use skyward_delta::format::{Delta, Head, Run};
 use skyward_delta::make::make;
-use skyward_delta::plan::{Plan, Refused};
+use skyward_delta::plan::{Aside, Plan, Refused};
 use skyward_delta::rom::Rom;
 use skyward_delta::sign::Trust;
 use skyward_delta::BLOCK;
@@ -21,7 +21,7 @@ fn update(old: &Rom, new: &Rom) -> (Head, Vec<u8>) {
 }
 
 fn put(phone: &Fake, update: &[u8]) -> anyhow::Result<skyward_delta::apply::Report> {
-    install(phone, &mut Delta::open(Cursor::new(update), Trust::Anyone)?, &|_, _| {})
+    install(phone, &mut Delta::all(|| Ok(Cursor::new(update)), Trust::Anyone)?, &|_, _| {})
 }
 
 fn refused(error: anyhow::Error) -> Refused {
@@ -54,7 +54,7 @@ fn only_what_changed_is_brought_and_the_check_is_made_on_the_phone() {
 
     let phone = Fake::new(&old);
     phone.cut_after(u64::MAX);
-    check(&phone, &head).unwrap();
+    check(&phone, &[&head]).unwrap();
     assert_eq!(phone.writes(), 0, "a look changes nothing");
     let report = put(&phone, &update).unwrap();
     assert!(phone.has(&new));
@@ -180,13 +180,13 @@ fn a_damaged_note_does_not_stand_in_the_way_of_an_update() {
 /// Every plan keeps the installed ROM's blocks and every other's apart.
 fn sound(phone: &Fake, head: &Head) {
     let md = phone.metadata();
-    let plan = Plan::new(&md, head).unwrap();
+    let plan = Plan::new(&md, head, &Aside::default()).unwrap();
     let mut owner = vec![0u8; (md.block_devices[0].size / BLOCK) as usize];
     let spans = |md: &skyward_lp::Metadata| -> Vec<_> { md.partitions.iter().flat_map(|p| skyward_delta::view::spans(p).unwrap()).collect() };
     for span in spans(&plan.before) {
         owner[span.0 as usize..span.end() as usize].fill(1);
     }
-    let written = plan.brought.iter().chain(plan.copies.iter().map(|(_, to)| to)).chain(plan.kept.iter().flatten());
+    let written = plan.brought.iter().chain(plan.copies.iter().map(|(_, to)| to)).chain(plan.images.iter().flat_map(|i| &i.kept));
     for span in written {
         for owner in &mut owner[span.0 as usize..span.end() as usize] {
             assert_eq!(std::mem::replace(owner, 2), 0, "a block is written twice, or is the old ROM's");
@@ -261,4 +261,131 @@ fn a_changed_kernel_is_put_in_place_and_the_phones_own_comes_back() {
     undo(&phone, &|_, _| {}).unwrap();
     assert!(phone.has(&own) && !phone.has(&old));
     assert_ne!(read(&own.raw[0]), read(&old.raw[0]));
+}
+
+/// Five builds, each a little other than the one before, some with another
+/// kernel, and the updates from each to the next.
+fn builds(super_blocks: u64) -> (Vec<Rom>, Vec<(Head, Vec<u8>)>) {
+    let boots: [&[u64]; 5] = [&[900, 901], &[900, 902], &[900, 902], &[900, 903, 904], &[900, 903, 904]];
+    let mut random = Random(9);
+    let mut ids: Vec<u64> = (1..=300).collect();
+    let mut roms = Vec::new();
+    for (version, boot) in boots.iter().enumerate() {
+        let vendor: Vec<u64> = (400..440 + version as u64).collect();
+        let salt = [version as u8; 4];
+        let system = vec![checked("system", &ids, &salt, 4), checked("vendor", &vendor, &salt, 0)];
+        roms.push(rom(&version.to_string(), system, vec![plain("dtbo", &[800]), plain("boot", boot)], super_blocks));
+        for i in 0..12 {
+            let at = random.below(ids.len() as u64 - 5) as usize;
+            ids[at..at + 3].fill(5000 + version as u64 * 100 + i);
+            ids.swap(at + 4, i as usize);
+        }
+    }
+    let updates = roms.windows(2).map(|pair| update(&pair[0], &pair[1])).collect();
+    (roms, updates)
+}
+
+fn joined(updates: &[(Head, Vec<u8>)]) -> Vec<u8> {
+    updates.iter().flat_map(|u| u.1.clone()).collect()
+}
+
+/// A phone with `rom` whose boot partition has room for any kernel here.
+fn roomy(rom: &Rom) -> Fake {
+    let mut phone = Fake::new(rom);
+    phone.widen("boot", 8);
+    phone
+}
+
+#[test]
+fn updates_one_after_the_other_go_in_as_one_and_come_out_as_one() {
+    let (roms, updates) = builds(1400);
+    let heads: Vec<&Head> = updates.iter().map(|u| &u.0).collect();
+    for first in 0..4 {
+        for last in first + 1..=4 {
+            let phone = roomy(&roms[first]);
+            phone.cut_after(u64::MAX);
+            let told = check(&phone, &heads[first..last]).unwrap();
+            assert_eq!(phone.writes(), 0);
+            let report = put(&phone, &joined(&updates[first..last])).unwrap();
+            assert_eq!(report, told, "it does what it says it would");
+            assert!(phone.has(&roms[last]) && !phone.held(), "{first} to {last}");
+            assert_eq!(undo(&phone, &|_, _| {}).unwrap(), first.to_string(), "back to the one the phone last ran");
+            assert!(phone.has(&roms[first]));
+            assert_eq!(undo(&phone, &|_, _| {}).unwrap(), last.to_string());
+            assert!(phone.has(&roms[last]));
+        }
+        // Sent again from the first on, what is in already is passed over.
+        let phone = roomy(&roms[first]);
+        put(&phone, &joined(&updates)).unwrap();
+        assert!(phone.has(&roms[4]));
+        assert_eq!(previous(&phone).unwrap(), Some(first.to_string()));
+        assert_eq!(refused(put(&phone, &joined(&updates)).unwrap_err()), Refused::Installed);
+    }
+}
+
+#[test]
+fn updates_that_do_not_follow_one_another_or_are_damaged_change_nothing() {
+    let (roms, updates) = builds(1400);
+    let refuses = |update: &[u8]| {
+        let phone = roomy(&roms[0]);
+        phone.cut_after(u64::MAX);
+        let why = put(&phone, update).unwrap_err();
+        assert!(phone.writes() == 0 && phone.has(&roms[0]), "{why:#}");
+        format!("{why:#}")
+    };
+    let gap = joined(&[updates[0].clone(), updates[2].clone()]);
+    assert!(refuses(&gap).contains("does not start from what the one before it makes"));
+    let turned = joined(&[updates[1].clone(), updates[0].clone()]);
+    assert!(refuses(&turned).contains("does not start from"));
+    let mut damaged = joined(&updates);
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(refuses(&damaged).contains("the update to 4 is damaged"));
+    assert!(matches!(refused(put(&roomy(&roms[0]), &joined(&updates[1..])).unwrap_err()), Refused::OtherRom(_)));
+}
+
+#[test]
+fn where_there_is_no_room_for_all_as_many_go_in_as_fit() {
+    let mut seen = Vec::new();
+    for super_blocks in (420..900).step_by(12) {
+        let (roms, updates) = builds(super_blocks);
+        let phone = roomy(&roms[0]);
+        let heads: Vec<&Head> = updates.iter().map(|u| &u.0).collect();
+        match fitting(&phone, &heads) {
+            Ok(count) => {
+                put(&phone, &joined(&updates[..count])).unwrap();
+                assert!(phone.has(&roms[count]));
+                seen.push(count);
+            }
+            Err(e) => {
+                assert!(matches!(refused(e), Refused::NoRoom { needed, free } if needed > free));
+                seen.push(0);
+            }
+        }
+    }
+    assert!(seen.is_sorted(), "more room never takes fewer: {seen:?}");
+    assert!([0, 1, 4].iter().all(|count| seen.contains(count)) && (seen.contains(&2) || seen.contains(&3)), "{seen:?}");
+}
+
+#[test]
+fn what_is_said_of_updates_that_do_not_go_in_is_what_is_wrong_with_all_of_them() {
+    let mut full = 0;
+    for super_blocks in (400..600).step_by(10) {
+        let (roms, updates) = builds(super_blocks);
+        let heads: Vec<&Head> = updates.iter().map(|u| &u.0).collect();
+        // With all but the last in, it is not that they are installed.
+        match fitting(&roomy(&roms[3]), &heads) {
+            Ok(count) => assert_eq!(count, 4),
+            Err(e) => {
+                assert!(matches!(refused(e), Refused::NoRoom { .. }));
+                full += 1;
+            }
+        }
+    }
+    assert!(full > 0);
+    let (roms, updates) = builds(1400);
+    let heads: Vec<&Head> = updates.iter().map(|u| &u.0).collect();
+    assert_eq!(refused(fitting(&roomy(&roms[4]), &heads).unwrap_err()), Refused::Installed);
+    // One is missing: those before it do not go in either.
+    let gap = [heads[0], heads[1], heads[3]];
+    assert!(fitting(&roomy(&roms[0]), &gap).unwrap_err().to_string().contains("does not start from"));
 }
