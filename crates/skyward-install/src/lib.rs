@@ -10,6 +10,8 @@ pub mod blockmap;
 pub mod cable;
 pub mod commands;
 pub mod computer;
+#[cfg(target_os = "android")]
+pub mod delta;
 pub mod fuse;
 pub mod image;
 pub mod keep;
@@ -183,6 +185,9 @@ pub enum Stage {
     Verifying { index: usize, count: usize, partition: String },
     /// It runs the package's own last steps and switches slots.
     Finishing,
+    /// A ROM update that holds only what changed is read, written and read
+    /// back: blocks so far, of all.
+    Changing { done: u64, total: u64 },
     /// The logical partition an image goes to is made as large as the
     /// image, in super's own record of its partitions.
     Resizing,
@@ -216,6 +221,8 @@ pub enum Outcome {
     /// The install script ran to its end; `wipe_cache` when it asked for
     /// the cache partition to be erased after.
     Ran { wipe_cache: bool },
+    /// The installed ROM is the one of this version now.
+    Updated { version: String },
     /// The system of this name is installed beside the installed one.
     SystemInstalled { name: String },
     /// Stopped before anything was written.
@@ -255,6 +262,13 @@ pub enum Refusal {
     /// An incremental package, which needs snapshots that recovery cannot
     /// make on a Virtual A/B phone.
     Incremental,
+    /// A ROM update that holds only what changed since a ROM that is not
+    /// the installed one.
+    OtherRom,
+    /// A ROM update to the ROM that is installed.
+    SameRom,
+    /// A ROM update that super has no room for beside the installed ROM.
+    NoSuperRoom,
     /// Older than the installed system: both build times.
     Older { package: i64, installed: i64 },
     /// Its security patch is older than the installed one, which leaves

@@ -540,7 +540,7 @@ impl Reset {
         }
         let first = self.steps()[0];
         let misc = bcb::misc();
-        bcb::write(&misc, &bcb::reset(self.keeps, self.keep_systems)).map_err(failed(first))?;
+        bcb::ask(&misc, &bcb::reset(self.keeps, self.keep_systems)).map_err(failed(first))?;
         if self.second && !self.keep_systems {
             tell(Event::At(Step::Systems));
             skyward_systems::install::remove().map_err(failed(Step::Systems))?;
@@ -564,7 +564,7 @@ impl Reset {
             tell(Event::At(Step::Cache));
             remake_cache(cache, &cache.filesystem).map_err(failed(Step::Cache))?;
         }
-        bcb::clear(&misc).map_err(failed(*self.steps().last().expect("a reset has parts")))
+        bcb::done(&misc).map_err(failed(*self.steps().last().expect("a reset has parts")))
     }
 }
 
@@ -1074,6 +1074,8 @@ fn give(path: &Path, look: &Look) -> Result<()> {
 /// to [`LOG_KEPT`]; the mark of an install cut off, which tells the next
 /// start that partitions may be half written; a kernel update's way back,
 /// whole, which is of the boot partition and not of the data a reset erases;
+/// the note of the last update of the ROM, whole, by which a switch cut off
+/// is ended and the ROM before it gone back to;
 /// and what the partitions of the phone's identity held before a restore
 /// wrote them, whole, which nobody else has: these only on a phone whose configuration asks for a
 /// careful reset (`[wipe] careful_reset`). A partition that no longer
@@ -1083,7 +1085,8 @@ pub fn remake_cache(entry: &Entry, filesystem: &str) -> Result<()> {
 }
 
 /// [`remake_cache`], keeping a kernel update's way back, the phone's identity
-/// before a restore and the mark of an install cut off where `all`.
+/// before a restore, the note of the last update of the ROM and the mark of an
+/// install cut off where `all`.
 fn remake_cache_keeping(entry: &Entry, filesystem: &str, all: bool) -> Result<()> {
     let at = Path::new(&entry.mount_point);
     let device = PathBuf::from(fstab::device(entry)?);
@@ -1123,14 +1126,15 @@ type Kept = Option<(Look, Vec<Log>)>;
 
 /// The folders kept on the cache partition on `device`, each by its name
 /// there, read with it mounted read-only at `at`: the recovery's logs, with
-/// the mark of an install cut off among them, a kernel update's way back and
-/// the phone's identity before a restore, these only where `all`. Nothing in one the partition does not
+/// the mark of an install cut off among them, a kernel update's way back,
+/// the phone's identity before a restore and the note of the last update of
+/// the ROM, these only where `all`. Nothing in one the partition does not
 /// have, and in each where it does not mount.
-fn read_kept(device: &Path, at: &Path, all: bool) -> Result<[(&'static str, Kept); 3]> {
+fn read_kept(device: &Path, at: &Path, all: bool) -> Result<[(&'static str, Kept); 4]> {
     let mark = Path::new(skyward_install::unfinished::MARK);
     debug_assert_eq!(mark.parent(), Some(Path::new(CACHE_LOGS)), "the mark is among the logs");
     let mark = mark.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut kept = [(CACHE_LOGS, None), (crate::kupdate::FOLDER, None), (crate::backup::IDENTITY_FOLDER, None)];
+    let mut kept = [(CACHE_LOGS, None), (crate::kupdate::FOLDER, None), (crate::backup::IDENTITY_FOLDER, None), (skyward_install::delta::FOLDER, None)];
     if mount::is_mount_point(at)? {
         mount::umount(at)?;
     }
@@ -1144,6 +1148,7 @@ fn read_kept(device: &Path, at: &Path, all: bool) -> Result<[(&'static str, Kept
         if all {
             kept[1].1 = read_folder(&at.join(crate::kupdate::FOLDER), |_| true, None)?;
             kept[2].1 = read_folder(&at.join(crate::backup::IDENTITY_FOLDER), |name| name.ends_with(".tar"), None)?;
+            kept[3].1 = read_folder(&at.join(skyward_install::delta::FOLDER), |_| true, None)?;
         }
         if kept[1].1.is_some() {
             skyward_sys::kmsg("a kernel update's way back is kept on the cache partition made afresh")?;
@@ -1516,6 +1521,9 @@ mod tests {
         let identity = at.join(crate::backup::IDENTITY_FOLDER);
         fs::create_dir(&identity).unwrap();
         fs::write(identity.join("efs-1.tar"), vec![b'e'; LOG_KEPT + 1000]).unwrap();
+        let update = at.join(skyward_install::delta::FOLDER);
+        fs::create_dir(&update).unwrap();
+        fs::write(update.join("note"), vec![b'n'; LOG_KEPT + 1000]).unwrap();
         fs::write(at.join("stray"), b"cached").unwrap();
         let labelled = label(&logs.join("last_log.1")).unwrap();
         mount::umount(&at).unwrap();
@@ -1541,6 +1549,8 @@ mod tests {
             assert_eq!(fs::read(way_back.join("pending")).unwrap(), b"release=4.19");
             let identity = fs::read(at.join(crate::backup::IDENTITY_FOLDER).join("efs-1.tar")).unwrap();
             assert_eq!(identity.len(), LOG_KEPT + 1000, "and so is what the phone's identity was before a restore");
+            let note = fs::read(at.join(skyward_install::delta::FOLDER).join("note")).unwrap();
+            assert_eq!(note.len(), LOG_KEPT + 1000, "and the note of the last update of the ROM");
             let earlier = fs::metadata(logs.join("last_log.1")).unwrap();
             assert_eq!((earlier.uid(), earlier.gid(), earlier.mode() & 0o7777), (1000, 2001, 0o640));
             let folder = fs::metadata(&logs).unwrap();

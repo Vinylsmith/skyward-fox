@@ -158,6 +158,15 @@ enum Cmd {
     /// snapshot as libsnapshot keeps it and as the kernel maps it, and the
     /// kernel's snapshot targets.
     Update,
+    /// The last ROM update that held only what changed, on a phone without
+    /// A/B slots: say which ROM it can be undone to, and with `--undo` go
+    /// back to it, which the phone does at its next start of the system.
+    /// Nothing else may be installing.
+    #[cfg(target_os = "android")]
+    LastUpdate {
+        #[arg(long)]
+        undo: bool,
+    },
     /// Merge the update into the slot the phone runs from, starting the
     /// merge where it has not begun, and follow it to its end.
     #[cfg(target_os = "android")]
@@ -356,6 +365,8 @@ fn main() -> Result<()> {
         Cmd::Mkfs { device, filesystem } => skyward_block::erase::make(&device, &filesystem, &[], false),
         Cmd::Lp { super_dev, slot } => lp(&super_dev, slot),
         Cmd::Update => update(),
+        #[cfg(target_os = "android")]
+        Cmd::LastUpdate { undo } => last_update(undo),
         #[cfg(target_os = "android")]
         Cmd::Merge => {
             let slot = booted_slot()?;
@@ -593,6 +604,21 @@ fn main() -> Result<()> {
             ui::run(&cfg, &programs, &font, &mono, kept, bcb::Request::default(), start, dump.as_deref())
         }
     }
+}
+
+#[cfg(target_os = "android")]
+fn last_update(undo: bool) -> Result<()> {
+    use skyward_install::delta;
+    anyhow::ensure!(skyward_vab::current_slot()?.is_none(), "a phone with A/B slots goes back to its other slot");
+    match delta::previous()? {
+        None => println!("no update can be undone"),
+        Some(version) if !undo => println!("can go back to {version}"),
+        Some(_) => {
+            let version = delta::undo(&|_, _| {})?;
+            println!("the ROM is {version} again; restart the phone, whose partitions still show the other");
+        }
+    }
+    Ok(())
 }
 
 fn booted_slot() -> Result<skyward_vab::Slot> {
@@ -952,7 +978,7 @@ fn recovery() -> Result<()> {
         });
         let request = message.request();
         if !request.work.lasts()
-            && let Err(e) = bcb::clear(&misc)
+            && let Err(e) = bcb::done(&misc)
         {
             // Left as it was, the message brings the phone back here at its
             // next start, which the menu still leaves by Reboot > System
@@ -971,7 +997,7 @@ fn recovery() -> Result<()> {
         if !request.unknown.is_empty() {
             skyward_sys::kmsg(&format!("misc arguments this recovery does not know: {:?}", request.unknown))?;
         }
-        if request.work == bcb::Work::Exit {
+        if request.work == bcb::Work::Exit && !request.finish_update {
             return processor::leave(if request.shutdown_after { Power::Off } else { Power::System });
         }
         // An update the system asked for starts counting its starts in misc,
@@ -990,6 +1016,36 @@ fn recovery() -> Result<()> {
         // otherwise replay its journal, which writes it.
         #[cfg(target_os = "android")]
         ui::hold_partitions();
+        // An update of the ROM cut off while it was switched to is ended
+        // before anything reads the ROM, and where that is all the phone
+        // was held here for, its system starts. A ROM left half of each
+        // stays held; the pages tell of it, and can install the whole one.
+        #[cfg(target_os = "android")]
+        if !cfg.device.ab {
+            use skyward_delta::apply::Ended;
+            match skyward_install::delta::settle(request.finish_update) {
+                Ok(None) => {}
+                Ok(Some(ended)) => {
+                    skyward_sys::kmsg(&match &ended {
+                        Ended::Switched(version) => format!("the ROM is {version} now"),
+                        Ended::Back { version, why } => format!("the ROM is {version} again, as the update could not be ended: {why}"),
+                        Ended::Superseded => "another ROM was installed over the update".into(),
+                        Ended::Nothing => "the update had not begun to switch, and the ROM is as it was".into(),
+                    })?;
+                    let through = match &request.work {
+                        bcb::Work::Menu | bcb::Work::Exit => true,
+                        // The very update that was cut off, which is in now.
+                        bcb::Work::Update(update) => matches!(ended, Ended::Switched(_)) && update.retry > 0 && !update.wipe_cache,
+                        _ => false,
+                    };
+                    if request.finish_update && through && !ui::unfinished().0 {
+                        bcb::done(&misc)?;
+                        return processor::leave(if request.shutdown_after { Power::Off } else { Power::System });
+                    }
+                }
+                Err(e) => skyward_sys::kmsg(&format!("an update of the ROM is cut off: {e:#}"))?,
+            }
+        }
         // The kernel starts the clock from the RTC, days after 1970 on these
         // phones; the screen and the files written still work without the
         // real time, so a failure goes to the kernel log. The WLAN sets it
@@ -1358,6 +1414,11 @@ fn identify(path: &Path) -> Result<()> {
             }
         }
         Package::Script => println!("a zip that installs itself with a script"),
+        Package::Delta => {
+            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+            let head = skyward_delta::format::Delta::open(file, None)?.head;
+            println!("a ROM update that holds only what changed, for {}: from {} to {}", head.device, head.from, head.to);
+        }
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);
             println!("a boot image of {} bytes, a root image of {} bytes ({}), starting {}", c.boot, c.root, c.manifest.filesystem, c.manifest.init);

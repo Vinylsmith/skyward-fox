@@ -643,7 +643,7 @@ fn main() -> Result<()> {
     let adding = |app: &mut App, name: &str, security: Security, field: Field, choosing: bool| {
         app.state.adding = Some(Adding { name: name.into(), security, field, choosing });
     };
-    let pages: [PageShot; 247] = [
+    let pages: [PageShot; 250] = [
         ("11-install-light-locked", Screen::Install, false, &|app| {
             app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: false };
         }),
@@ -712,6 +712,15 @@ fn main() -> Result<()> {
             script(app, Install::Finished { outcome: Outcome::Failed(Failure::Script(1)), damage: Some(Damage::Script) }, true);
             let why = "write /dev/block/by-name/recovery_a: Input/output error (os error 5)";
             app.state.reflash = Some(Reflash::Failed(why.into()));
+        }),
+        ("20-install-changes-light", Screen::Installing, false, &|app| {
+            from_storage(app, Install::Updating { version: Some("bkg-b7398255".into()), stage: Some(Stage::Changing { done: 700, total: 1900 }), overwriting: false });
+        }),
+        ("20-install-changes-dark-installed", Screen::Installing, true, &|app| {
+            from_storage(app, Install::Finished { outcome: Outcome::Updated { version: "bkg-b7398255".into() }, damage: None });
+        }),
+        ("20-install-changes-light-other-rom", Screen::Installing, false, &|app| {
+            from_storage(app, Install::Finished { outcome: Outcome::Refused(Refusal::OtherRom), damage: None });
         }),
         ("20-install-script-verifying", Screen::Installing, false, &|app| {
             let stage = Some(Stage::Signature { done: 10_485_760, total: 25_164_934 });

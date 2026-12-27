@@ -442,6 +442,32 @@ mod tests {
     use skyward_install::Failure;
 
     #[test]
+    fn an_update_of_what_changed_shows_how_far_it_is_and_only_a_switch_left_half_as_damage() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.install_opened("/cache/recovery/update".into(), 187_000_000, 0);
+        app.install(Event::Ready { version: Some("2".into()), wipe: false }, 0);
+        app.install(Event::Installing { version: Some("2".into()) }, 0);
+        let stage = Stage::Changing { done: 3, total: 4 };
+        app.install(Event::Progress(stage.clone()), 0);
+        assert_eq!(app.state.install, Install::Updating { version: Some("2".into()), stage: Some(stage), overwriting: false });
+        let failed = || Event::Finished(Outcome::Failed(Failure::Error("the storage failed".into())));
+        let damage = |app: &App| match &app.state.install {
+            Install::Finished { damage, .. } => damage.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut whole = App::new(Screen::Home, W, H, PPD);
+        whole.install(Event::Installing { version: None }, 0);
+        whole.install(failed(), 0);
+        assert_eq!(damage(&whole), None, "the installed ROM is as it was");
+        app.install(Event::Overwriting, 0);
+        app.install(failed(), 0);
+        assert_eq!(damage(&app), Some(Damage::System));
+        app.install(Event::Finished(Outcome::Updated { version: "2".into() }), 0);
+        let (f, i) = (fonts(), info());
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::RebootTo(Target::System)));
+    }
+
+    #[test]
     fn a_kernel_update_to_take_back_shows_under_the_phone_and_installs_its_backup() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Home, W, H, PPD);

@@ -196,7 +196,17 @@ pub fn install<R: Read + Seek>(phone: &impl Phone, delta: &mut Delta<R>, tell: &
     };
     prove(phone, &note.to, &plan.after, &meter).context("the new ROM did not come out as it should")?;
     images(phone, &note.from.raw, &meter).context("what the update takes the place of was not kept as it is")?;
-    switch(phone, note, &plan.after, &meter)?;
+    if let Err(why) = switch(phone, note, &plan.after, &meter) {
+        // Half of it may be done, which the phone does not start with: on
+        // to the end after all, or else back.
+        return match settle(phone, tell) {
+            Ok(Ended::Switched(_)) => Ok(report),
+            // All that was left was to let the phone go.
+            Ok(Ended::Nothing) if previous(phone)? == Some(head.from) => Ok(report),
+            Ok(_) => Err(why),
+            Err(half) => Err(why.context(format!("{half:#}"))),
+        };
+    }
     Ok(report)
 }
 
@@ -230,7 +240,8 @@ fn fill<R: Read>(phone: &impl Phone, delta: &mut Delta<R>, plan: &Plan, meter: &
     }
     let mut images = Vec::new();
     for ((raw, waiting), kept) in delta.head.raw.iter().zip(&plan.waiting).zip(&plan.kept) {
-        let now = View::new(phone.raw(&raw.name)?, &[Span(0, raw.blocks)]);
+        let disk_now = phone.raw(&raw.name)?;
+        let now = View::new(&*disk_now, &[Span(0, raw.blocks)]);
         let sum = now.sum(&[], &|blocks| meter.more(blocks))?;
         copy(&now, &View::new(disk, kept), raw.blocks, meter)?;
         let image = |sha256, at: &Vec<Span>| Image { name: raw.name.clone(), sha256, at: at.clone() };
@@ -292,7 +303,7 @@ fn switch(phone: &impl Phone, mut note: Note, md: &Metadata, meter: &Meter) -> R
     for image in &note.to.raw {
         let disk = phone.raw(&image.name)?;
         let blocks = image.at.iter().map(|s| s.1).sum();
-        let to = View::new(disk, &[Span(0, blocks)]);
+        let to = View::new(&*disk, &[Span(0, blocks)]);
         copy(&View::new(phone.super_device(), &image.at), &to, blocks, meter)?;
         disk.sync()?;
         disk.reread()?;
@@ -313,6 +324,31 @@ pub enum Ended {
     Switched(String),
     /// Something else was installed since, which stays.
     Superseded,
+    /// It could not be gone on with, for this reason, and the ROM of this
+    /// version is installed whole again.
+    Back { version: String, why: String },
+}
+
+/// Whether a switch was cut off, so that the installed ROM may be half of
+/// each: it is for [`settle`] to end, and until then the phone is held.
+pub fn cut_off(phone: &impl Phone) -> Result<bool> {
+    Ok(Note::read(phone)?.is_some_and(|n| n.going))
+}
+
+/// [`finish`], or where that cannot be, [`undo`]. An error leaves the
+/// phone as it was, held in the recovery where a switch was cut off.
+pub fn settle(phone: &impl Phone, tell: &(dyn Fn(u64, u64) + Sync)) -> Result<Ended> {
+    finish(phone, tell).or_else(|why| match undo(phone, tell) {
+        Ok(version) => Ok(Ended::Back { version, why: format!("{why:#}") }),
+        Err(e) => Err(why.context(format!("neither ROM can be made whole; to go back failed: {e:#}"))),
+    })
+}
+
+/// The whole ROM was installed: what the last update left is of no use,
+/// and nothing of it holds the phone.
+pub fn forget(phone: &impl Phone) -> Result<()> {
+    phone.set_note(None)?;
+    phone.hold(false)
 }
 
 /// Go on with a switch that was cut off, as the recovery does whenever it

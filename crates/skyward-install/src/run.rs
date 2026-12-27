@@ -379,7 +379,7 @@ fn receive<L: Link + Send + 'static>(ctx: &mut Context, mut conn: Connection<L>,
     let _ = kmsg(&format!("install: {acks}"));
     ctx.link = vec![acks];
     let ending = |outcome: &Outcome| match (rescue, outcome) {
-        (true, Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::SystemInstalled { .. }) | (false, _) => adb::DONE,
+        (true, Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::Updated { .. } | Outcome::SystemInstalled { .. }) | (false, _) => adb::DONE,
         (true, _) => adb::FAILED,
     };
     if let Err(e) = offer.check() {
@@ -649,8 +649,92 @@ fn install_served<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: 
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => run_script(ctx, size),
+        Package::Delta => install_delta(ctx),
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
+    }
+}
+
+/// Turn the installed ROM into the one the update being served is for, once
+/// the user agrees, or at once where the system asked for it. The installed
+/// ROM stays whole in super until the new one is, read back; a restart in
+/// the switch from one to the other brings the phone back here, where
+/// [`crate::delta::settle`] ends it.
+fn install_delta(ctx: &mut Context) -> Result<Done> {
+    use skyward_delta::{apply, format::Delta, plan::Refused};
+    let refused = |r| Ok(Done::Decided(Outcome::Refused(r)));
+    if skyward_vab::current_slot()?.is_some() {
+        return refused(Refusal::Incremental);
+    }
+    if let Some(refusal) = short_of_charge(ctx.origin)? {
+        return refused(refusal);
+    }
+    // It carries its own sums, which hold it against damage, and no
+    // signature, which would say who made it.
+    if ctx.options.signed {
+        return refused(Refusal::Unsigned);
+    }
+    let file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the update")?);
+    let mut delta = Delta::open(file, None).context("read the update")?;
+    let _ = kmsg(&format!("install: from {} to {}, for {}", delta.head.from, delta.head.to, delta.head.device));
+    if delta.head.device != own_codename()? {
+        return refused(Refusal::OtherDevice(delta.head.device.clone()));
+    }
+    let version = delta.head.to.clone();
+    let phone = crate::delta::phone()?;
+    if let Err(e) = apply::check(&phone, &delta.head) {
+        let _ = kmsg(&format!("install: {e:#}"));
+        return match e.downcast()? {
+            // Asked for again after a restart cut it off, which the
+            // recovery ended as it started.
+            Refused::Installed if ctx.origin == (Origin::Asked { retry: true }) => Ok(Done::Decided(Outcome::Updated { version })),
+            Refused::Installed => refused(Refusal::SameRom),
+            Refused::OtherRom(_) => refused(Refusal::OtherRom),
+            Refused::NoRoom { .. } | Refused::Pieces(_) => refused(Refusal::NoSuperRoom),
+        };
+    }
+    // The screen may have left the page before it heard the package came.
+    if ctx.shared.cancelled() {
+        return Ok(Done::Decided(Outcome::Cancelled));
+    }
+    // Whatever is sent, the installed ROM goes, as with an install script.
+    if !matches!(ctx.origin, Origin::Asked { .. }) {
+        ctx.send(Event::Ready { version: Some(version.clone()), wipe: false });
+        match ctx.commands.recv() {
+            Ok(Command::Install) => {}
+            Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
+            Ok(other) => bail!("an update waiting to be agreed to was told {other:?}"),
+        }
+    }
+    ctx.underway();
+    ctx.send(Event::Installing { version: Some(version.clone()) });
+    crate::delta::note_folder()?;
+    detach_once(ctx)?;
+    skyward_vab::unmap_single().context("unmap the installed ROM")?;
+    let events = ctx.events.clone();
+    let told = std::sync::Mutex::new(None::<Instant>);
+    let tell = move |done: u64, total: u64| {
+        // Told from several threads at once: one of them is enough.
+        let Ok(mut told) = told.try_lock() else { return };
+        if told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+            events.tell(Event::Progress(Stage::Changing { done, total }));
+            *told = Some(Instant::now());
+        }
+    };
+    let started = Instant::now();
+    match apply::install(&phone, &mut delta, &tell) {
+        Ok(report) => {
+            let _ = kmsg(&format!("install: the ROM is {version} now, after {:.1} s: {report:?}", started.elapsed().as_secs_f64()));
+            Ok(Done::Decided(Outcome::Updated { version }))
+        }
+        Err(e) => {
+            // The page says what that leaves: the installed ROM as it was,
+            // or one that does not start.
+            if apply::cut_off(&phone).unwrap_or(true) {
+                ctx.send(Event::Overwriting);
+            }
+            Err(e.context("update the ROM"))
+        }
     }
 }
 
@@ -764,6 +848,7 @@ fn describe(package: &Package) -> String {
         Package::Image(image) if image.layout.sparse => format!("a sparse image of {:?}, {} bytes in its partition", image.kind, image.layout.size),
         Package::Image(image) => format!("an image of {:?}", image.kind),
         Package::Script => "a zip with an install script".into(),
+        Package::Delta => "a ROM update that holds only what changed".into(),
         Package::System(c) => format!("the system {} {}, to install beside the installed one", c.manifest.name, c.manifest.version),
         Package::Unknown => "a file of no known kind".into(),
     }
@@ -1253,6 +1338,15 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     // installs to the other slot switches to.
     if let Some(kept) = &kept {
         reflash(ctx, kept, skyward_vab::boot::next_slot().context("ask which slot starts next"));
+    }
+    // A whole ROM leaves nothing of what an update that holds only what
+    // changed may have left: the ROM before it, or a switch cut off.
+    if slot.is_none()
+        && matches!(ran, Ok((0, _)))
+        && File::open(fuse::PACKAGE).context("open the package").and_then(|zip| package::whole_rom(BufReader::new(zip))).unwrap_or(false)
+        && let Err(e) = crate::delta::forget()
+    {
+        let _ = kmsg(&format!("install: what the last update of the ROM left was not taken away: {e:#}"));
     }
     // Only a script that ended well takes the mark away: one that failed
     // may have written part of what it writes.

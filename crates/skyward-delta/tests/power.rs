@@ -5,12 +5,13 @@
 mod common;
 
 use common::{checked, plain, rom, Fake, Random};
-use skyward_delta::apply::{finish, install, previous, undo, Ended};
+use skyward_delta::apply::{cut_off, finish, forget, install, previous, settle, undo, Ended};
 use skyward_delta::format::Delta;
 use skyward_delta::make::make;
 use skyward_delta::plan::Refused;
 use skyward_delta::rom::Rom;
 use std::io::Cursor;
+use std::sync::atomic::Ordering;
 
 const SUPER: u64 = 420;
 
@@ -150,6 +151,40 @@ fn an_update_over_an_update_cut_off_anywhere_leaves_one_of_the_two() {
             assert!(phone.has(if version == "1" { &first } else { &second }));
         }
     });
+}
+
+#[test]
+fn a_switch_the_storage_fails_goes_on_or_back_or_holds_the_phone() {
+    let (old, new) = builds();
+    let update = update(&old, &new);
+    let failing = |writes: u64| {
+        let phone = Fake::new(&old);
+        phone.raw["boot"].failing.store(writes, Ordering::Relaxed);
+        (put(&phone, &update), phone)
+    };
+    let (done, phone) = failing(1);
+    done.unwrap();
+    assert!(phone.has(&new) && !phone.held(), "gone on with");
+
+    let (done, phone) = failing(2);
+    assert!(format!("{:#}", done.unwrap_err()).contains("the storage failed"));
+    assert!(phone.has(&old) && !phone.held() && !cut_off(&phone).unwrap(), "gone back");
+    put(&phone, &update).unwrap();
+    assert!(phone.has(&new));
+
+    let (done, phone) = failing(u64::MAX);
+    assert!(format!("{:#}", done.unwrap_err()).contains("neither ROM"));
+    assert!(phone.held() && cut_off(&phone).unwrap());
+    settle(&phone, &|_, _| {}).unwrap_err();
+    assert!(phone.held() && cut_off(&phone).unwrap());
+    phone.raw["boot"].failing.store(0, Ordering::Relaxed);
+    assert!(matches!(settle(&phone, &|_, _| {}).unwrap(), Ended::Switched(_)));
+    assert!((phone.has(&old) || phone.has(&new)) && !phone.held());
+
+    // The whole ROM installed over one left half.
+    let (_, phone) = failing(u64::MAX);
+    forget(&phone).unwrap();
+    assert!(!phone.held() && !cut_off(&phone).unwrap() && previous(&phone).unwrap().is_none());
 }
 
 #[test]

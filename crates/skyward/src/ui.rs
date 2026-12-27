@@ -283,8 +283,9 @@ fn earlier_starts(cfg: &DeviceConfig) -> Vec<PathBuf> {
 /// Whether the last install, and the last restore, on a phone without A/B
 /// slots were cut off before they ended, by the marks they leave in the
 /// cache partition; see [`skyward_install::unfinished`]. A reason it cannot
-/// be told goes to the kernel log.
-fn unfinished() -> (bool, bool) {
+/// be told goes to the kernel log. The phone being held for an update of the
+/// ROM that could not be ended counts as an install cut off.
+pub fn unfinished() -> (bool, bool) {
     use skyward_install::unfinished::{found, MARK, RESTORE_MARK};
     let cut_off = |cache: &Path, mark: &str, what: &str| match found(cache, mark) {
         Some(says) => {
@@ -293,12 +294,13 @@ fn unfinished() -> (bool, bool) {
         }
         None => false,
     };
+    let held = bcb::holds(&bcb::misc()).unwrap_or(false);
     match cache_mounted() {
-        Ok(Some(cache)) => (cut_off(cache, MARK, "install"), cut_off(cache, RESTORE_MARK, "restore")),
-        Ok(None) => (false, false),
+        Ok(Some(cache)) => (held | cut_off(cache, MARK, "install"), cut_off(cache, RESTORE_MARK, "restore")),
+        Ok(None) => (held, false),
         Err(e) => {
             let _ = skyward_sys::kmsg(&format!("whether the last install and restore finished is not known: {e:#}"));
-            (false, false)
+            (held, false)
         }
     }
 }
@@ -1987,7 +1989,7 @@ impl<'a> Pages<'a> {
                 if !retry && panicked() {
                     skyward_sys::kmsg("the phone came here after its kernel stopped, so the update asked for is not installed")?;
                     self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Refused(skyward_install::Refusal::Panicked)), monotonic_ms());
-                    bcb::clear(&self.misc)?;
+                    bcb::done(&self.misc)?;
                     self.kept = false;
                 } else {
                     let (package, needs) = asked::locate(&update.package, self.app.state.cache_partition);
@@ -2024,7 +2026,7 @@ impl<'a> Pages<'a> {
                 // to, and the request is done with.
                 None => {
                     skyward_sys::kmsg(&format!("asked to switch to the system {to:?}, which this phone cannot hold"))?;
-                    bcb::clear(&self.misc)?;
+                    bcb::done(&self.misc)?;
                     self.kept = false;
                 }
             },
@@ -2439,7 +2441,7 @@ impl<'a> Pages<'a> {
         // A reset that keeps files and is not through has its own request
         // in misc, which stays: the phone comes back to it until it is.
         if self.kept && !self.app.state.reset_unfinished {
-            bcb::clear(&self.misc)?;
+            bcb::done(&self.misc)?;
             self.kept = false;
         }
         Ok(())
@@ -2462,7 +2464,7 @@ impl Pages<'_> {
         let told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
         for ev in told {
             let finished = matches!(ev, Told::Finished(_));
-            let installed = matches!(ev, Told::Finished(Outcome::Installed { .. } | Outcome::Ran { .. }));
+            let installed = matches!(ev, Told::Finished(Outcome::Installed { .. } | Outcome::Ran { .. } | Outcome::Updated { .. }));
             let wipe_after = matches!(ev, Told::Finished(Outcome::Installed { wipe: true, .. }));
             let script_cache = matches!(ev, Told::Finished(Outcome::Ran { wipe_cache: true, .. }));
             // A second system installed is read for the pages to show.
@@ -2527,7 +2529,7 @@ impl Pages<'_> {
                 // Android's own recovery tells it.
                 if let Some((target, again)) = self.rescue_leaves.take() {
                     if again {
-                        bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
+                        bcb::ask(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
                     }
                     power(target, self.cfg.device.download_mode)?;
                 }
@@ -2584,7 +2586,7 @@ impl Pages<'_> {
                     self.app.erase_ended(outcome.map_err(erase_stop), now);
                     self.done_with_request()?;
                     if done && self.app.state.erase.reset {
-                        bcb::clear(&self.misc)?;
+                        bcb::done(&self.misc)?;
                     }
                     if done && self.erase_leaves {
                         self.leave_at = Some(now + LEAVE_AFTER_MS);

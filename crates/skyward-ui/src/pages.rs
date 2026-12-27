@@ -1070,6 +1070,10 @@ fn update_stage(l: Lang, stage: Option<&Stage>) -> (String, Option<f32>) {
         Some(Stage::Verifying { index, count, partition }) => {
             (texts::installing::update_verifying(l, partition, index + 1, count), Some(*index as f32 / *count as f32))
         }
+        Some(Stage::Changing { done, total }) => {
+            let s = share(*done, *total);
+            (texts::installing::update_changing(l, percent(s)), Some(s))
+        }
         Some(Stage::Finishing) => (l.pick(texts::installing::UPDATE_FINISHING).into(), None),
         Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING).into(), Some(*done as f32 / *total as f32)),
         Some(
@@ -1545,6 +1549,13 @@ fn finished(
             out.extend(hits(&next.rows, &[Action::RebootTo(Target::System)]));
             let y = reflashed(c, cx, next.bottom);
             afterwards_of(c, cx, y, true)
+        }
+        Outcome::Updated { version } => {
+            let detail = format!("{version} · {}", l.pick(texts::installing::confirm::STARTS_AFTER_REBOOT));
+            let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, &detail)]).bottom;
+            let next = widgets::list(c, t, f, y + gap, &[restart]);
+            out.extend(hits(&next.rows, &[Action::RebootTo(Target::System)]));
+            afterwards_of(c, cx, next.bottom, true)
         }
         Outcome::Flashed { partition, slots } => {
             let detail = match slots.as_slice() {

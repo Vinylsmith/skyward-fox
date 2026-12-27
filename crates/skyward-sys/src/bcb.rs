@@ -19,6 +19,10 @@ const MEMTAG_MESSAGE: Range<u64> = 32 * 1024 + 64..32 * 1024 + 128;
 /// recovery to erase the phone by: from 16 KiB up to the system's own space.
 const WIPE_PACKAGE: Range<u64> = 16 * 1024..32 * 1024;
 
+/// The argument that holds the phone in the recovery while the installed
+/// ROM is half switched to another; see [`hold`].
+const HELD: &str = "--finish_update";
+
 /// The filesystems a request may have the data partition formatted as, the
 /// two Android's own recovery formats it as.
 pub const REFORMATS: [&str; 2] = ["ext4", "f2fs"];
@@ -165,6 +169,7 @@ impl Bcb {
                     None => unread(),
                 },
                 "keep_systems" => keep_systems = true,
+                "finish_update" => r.finish_update = true,
                 // How Android's own recovery reads a package, and how its
                 // text shows.
                 "install_with_fuse" | "update_wipe" | "export_validate" | "show_text" => {}
@@ -225,6 +230,27 @@ impl Bcb {
         Bcb { command: "boot-recovery".into(), args }
     }
 
+    /// This message, which then brings the phone back to the recovery as
+    /// well until [`Bcb::let_go`]. The work it asks for is kept where a
+    /// restart would come back to it anyway.
+    fn held(&self) -> Bcb {
+        let mut args = match self.request().work {
+            // What the command alone asks for, an argument has to say now.
+            Work::Rescue if self.args.is_empty() => vec!["--rescue".to_string()],
+            work if work.lasts() => self.args.clone(),
+            _ => Vec::new(),
+        };
+        args.retain(|a| a != HELD);
+        args.push(HELD.into());
+        Bcb { command: "boot-recovery".into(), args }
+    }
+
+    /// What is left of the message where it no longer holds the phone.
+    fn let_go(&self) -> Bcb {
+        let args: Vec<String> = self.args.iter().filter(|a| *a != HELD).cloned().collect();
+        if args.is_empty() { Bcb::default() } else { Bcb { command: self.command.clone(), args } }
+    }
+
     /// Lay the message out over `raw`, a bootloader message read from misc:
     /// the command, and the arguments under the line that says they are
     /// the recovery's, with the rest of the fields left as they were.
@@ -259,6 +285,9 @@ pub struct Request {
     /// Erasing data leaves alone the memory tagging asked of the
     /// bootloader.
     pub keep_memtag_mode: bool,
+    /// The installed ROM may be half switched to another, whatever else is
+    /// asked: that comes to an end before anything starts from it.
+    pub finish_update: bool,
     /// Arguments the recovery knows nothing of.
     pub unknown: Vec<String>,
 }
@@ -371,6 +400,43 @@ pub fn write(misc: &Path, bcb: &Bcb) -> Result<()> {
     bcb.lay_over(&mut raw)?;
     f.write_all_at(&raw, 0).with_context(|| format!("write {}", misc.display()))?;
     f.sync_all().with_context(|| format!("sync {}", misc.display()))
+}
+
+/// Whether the message in misc is one that [`hold`] left.
+pub fn holds(misc: &Path) -> Result<bool> {
+    Ok(read(misc)?.request().finish_update)
+}
+
+/// Have the phone start into the recovery, whatever it is asked to start,
+/// until [`let_go`]: while the installed ROM is half switched to another,
+/// its system must not run. What misc asks for besides stays asked.
+pub fn hold(misc: &Path) -> Result<()> {
+    // A message nobody can read asks for nothing.
+    write(misc, &read(misc).unwrap_or_default().held())
+}
+
+/// Take back what [`hold`] did, and nothing where it did nothing.
+pub fn let_go(misc: &Path) -> Result<()> {
+    let message = read(misc)?;
+    if !message.request().finish_update {
+        return Ok(());
+    }
+    match message.let_go() {
+        left if left.args.is_empty() => clear(misc),
+        left => write(misc, &left),
+    }
+}
+
+/// Have misc ask for `bcb`, in place of what it asked for, but hold the
+/// phone still where it did.
+pub fn ask(misc: &Path, bcb: &Bcb) -> Result<()> {
+    if holds(misc).unwrap_or(false) { write(misc, &bcb.held()) } else { write(misc, bcb) }
+}
+
+/// What misc asked for is done with: a restart starts the system, unless
+/// the phone is held.
+pub fn done(misc: &Path) -> Result<()> {
+    if holds(misc).unwrap_or(false) { write(misc, &Bcb::default().held()) } else { clear(misc) }
 }
 
 /// The wipe package the system of an A/B phone left in misc, `size` bytes,
@@ -507,6 +573,50 @@ mod tests {
         assert_eq!(asked("boot-recovery", &["--reset_keeping=storage", "--wipe_data"]).work, Work::Reset { keeps: Keeps::Storage, systems: false });
         assert_eq!(asked("boot-recovery", &["--reset_keeping=photos"]).work, Work::Unsupported("--reset_keeping=photos".into()));
         assert_eq!(asked("boot-recovery", &["--keep_systems"]).work, Work::Menu, "alone, it shapes nothing");
+    }
+
+    #[test]
+    fn a_phone_held_comes_back_to_the_recovery_whatever_else_is_asked_or_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let misc = dir.path().join("misc");
+        let says = |command: &str, args: &[&str]| {
+            let read = read(&misc).unwrap();
+            assert_eq!((read.command.as_str(), read.args.iter().map(String::as_str).collect::<Vec<_>>()), (command, args.to_vec()));
+        };
+        let update = Bcb { command: "boot-recovery".into(), args: vec!["--update_package=/cache/a".into(), "--retry_count=1".into()] };
+        std::fs::write(&misc, [0u8; SIZE]).unwrap();
+        let_go(&misc).unwrap();
+        says("", &[]);
+        hold(&misc).unwrap();
+        hold(&misc).unwrap();
+        says("boot-recovery", &["--finish_update"]);
+        let request = read(&misc).unwrap().request();
+        assert!(request.finish_update && request.work == Work::Menu && request.unknown.is_empty());
+        done(&misc).unwrap();
+        says("boot-recovery", &["--finish_update"]);
+        ask(&misc, &update).unwrap();
+        says("boot-recovery", &["--update_package=/cache/a", "--retry_count=1", "--finish_update"]);
+        assert!(matches!(read(&misc).unwrap().request().work, Work::Update(_)), "the work asked for is still read");
+        let_go(&misc).unwrap();
+        says("boot-recovery", &["--update_package=/cache/a", "--retry_count=1"]);
+        hold(&misc).unwrap();
+        done(&misc).unwrap();
+        says("boot-recovery", &["--finish_update"]);
+        let_go(&misc).unwrap();
+        says("", &[]);
+        ask(&misc, &update).unwrap();
+        done(&misc).unwrap();
+        says("", &[]);
+        // What only the command says, and what a restart does not come back to.
+        for (command, args, held) in [("boot-rescue", &[][..], &["--rescue", "--finish_update"][..]), ("boot-recovery", &["--just_exit"], &["--finish_update"])] {
+            write(&misc, &Bcb { command: command.into(), args: args.iter().map(|a| a.to_string()).collect() }).unwrap();
+            hold(&misc).unwrap();
+            says("boot-recovery", held);
+        }
+        // One nobody can read gives way.
+        std::fs::write(&misc, message(b"boot-recovery", b"--wipe_data\n")).unwrap();
+        hold(&misc).unwrap();
+        says("boot-recovery", &["--finish_update"]);
     }
 
     #[test]

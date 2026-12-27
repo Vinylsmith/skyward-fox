@@ -26,6 +26,7 @@ sha1 = { version = "0.10.7", features = ["oid"] }
 sha2 = { version = "0.10.9", features = ["oid", "asm"] }
 skyward-block = { path = "../skyward-block" }
 skyward-config = { path = "../skyward-config" }
+skyward-delta = { path = "../skyward-delta" }
 skyward-info = { path = "../skyward-info" }
 skyward-lp = { path = "../skyward-lp" }
 skyward-sys = { path = "../skyward-sys" }

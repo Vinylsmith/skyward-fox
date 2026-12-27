@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const MAGIC: &[u8; 8] = b"SKYDELTA";
+/// What an update's file starts with.
+pub const MAGIC: &[u8; 8] = b"SKYDELTA";
 const VERSION: u32 = 1;
 
 /// What comes before the head: the magic, the version, how long the head is

@@ -13,6 +13,7 @@ use skyward_delta::view::View;
 use skyward_delta::{verity, BLOCK};
 use skyward_lp::{BlockDevice, Geometry, Group, Metadata, Partition, Store, ATTR_READONLY};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct Random(pub u64);
@@ -165,6 +166,8 @@ pub struct Disk {
     sure: Mutex<Vec<u8>>,
     /// What was written and not synced, sector by sector.
     loose: Mutex<Vec<(usize, Vec<u8>)>>,
+    /// How many of the next writes fail, with the power on.
+    pub failing: AtomicU64,
 }
 
 impl Store for Disk {
@@ -183,6 +186,10 @@ impl Store for Disk {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        if self.failing.load(Ordering::Relaxed) > 0 {
+            self.failing.fetch_sub(1, Ordering::Relaxed);
+            bail!("the storage failed");
+        }
         let cut = self.power.use_up();
         let at = offset as usize;
         let mut now = self.now.lock().unwrap();
@@ -209,7 +216,7 @@ impl Store for Disk {
 
 impl Disk {
     fn new(bytes: Vec<u8>, power: &Arc<Power>) -> Disk {
-        Disk { power: power.clone(), sure: Mutex::new(bytes.clone()), now: Mutex::new(bytes), loose: Mutex::default() }
+        Disk { power: power.clone(), sure: Mutex::new(bytes.clone()), now: Mutex::new(bytes), loose: Mutex::default(), failing: AtomicU64::new(0) }
     }
 
     fn after_a_loss(&self, random: &mut Random, power: &Arc<Power>) -> Disk {
@@ -273,7 +280,7 @@ impl Phone for Fake {
         &self.super_device
     }
 
-    fn raw(&self, name: &str) -> Result<&Disk> {
+    fn raw(&self, name: &str) -> Result<impl std::ops::Deref<Target = Disk>> {
         self.raw.get(name).ok_or_else(|| anyhow::anyhow!("no {name}"))
     }
 

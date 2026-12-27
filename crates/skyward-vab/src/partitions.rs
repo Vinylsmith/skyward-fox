@@ -243,6 +243,18 @@ pub fn release_single() -> Result<()> {
     Ok(())
 }
 
+/// Take the mappings [`release_single`] leaves away, for work that lays the
+/// partitions out anew: what maps them next goes by super as it is then.
+pub fn unmap_single() -> Result<()> {
+    let md = skyward_lp::read(&super_device(), 0)?;
+    for p in single_partitions(&md) {
+        if dm::status(&p.name)?.is_some() {
+            dm::remove(&p.name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Start merging the update into `slot`, the slot it went to and the phone
 /// runs from, its partitions mapped through their snapshots; see
 /// [`snapshots::initiate`]. `tell` tells the bootloader where the update

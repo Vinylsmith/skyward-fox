@@ -86,12 +86,6 @@ fn show(name: Sum, head: &Head) {
 
 /// The files a phone laid out in `dir` is made of.
 fn phone(dir: &Path) -> Result<Files> {
-    let mut raw = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".raw"));
-        raw.extend(name.map(|name| (name.to_owned(), path.clone())));
-    }
     let held = dir.join("held");
     let hold = move |hold: bool| -> Result<()> {
         if hold {
@@ -101,7 +95,8 @@ fn phone(dir: &Path) -> Result<Files> {
         }
         Ok(())
     };
-    Files::open(&dir.join("super"), raw.iter().map(|(name, path)| (name.as_str(), path.as_path())), &dir.join("note"), hold)
+    let raw = dir.to_owned();
+    Files::open(&dir.join("super"), move |name| Ok(raw.join(format!("{name}.raw"))), &dir.join("note"), hold)
 }
 
 fn lay(rom: &Path, dir: &Path) -> Result<()> {
@@ -131,7 +126,8 @@ fn same(dir: &Path, rom: &Path) -> Result<()> {
         println!("  {:8} {ours}, {} extents", image.name, md.partition(&image.name).map_or(0, |p| p.extents.len()));
     }
     for image in &rom.raw {
-        let view = View::new(phone.raw(&image.name)?, &[Span(0, image.blocks)]);
+        let disk = phone.raw(&image.name)?;
+        let view = View::new(&*disk, &[Span(0, image.blocks)]);
         let (ours, theirs) = (view.sum(&[], &|_| {})?, image.view().sum(&[], &|_| {})?);
         ensure!(ours == theirs, "{} is {ours}, not {theirs}", image.name);
         println!("  {:8} {ours}", image.name);

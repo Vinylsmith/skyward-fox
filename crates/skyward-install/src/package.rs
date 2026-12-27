@@ -7,6 +7,7 @@
 use crate::image::{self, Image};
 use crate::Refusal;
 use anyhow::{bail, Context, Result};
+use skyward_delta::format::MAGIC;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -18,6 +19,10 @@ const PROPERTIES: &str = "payload_properties.txt";
 const METADATA: &str = "META-INF/com/android/metadata";
 /// The install script of a zip that installs itself.
 pub const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
+
+/// What a zip that installs a whole ROM on a phone without A/B slots makes
+/// super's partitions by: they are made afresh, whatever was in them.
+const WHOLE_ROM: &str = "dynamic_partitions_op_list";
 
 /// What a zip starts with.
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
@@ -64,6 +69,8 @@ pub enum Package {
     Image(Image),
     /// A zip that installs itself by running the script inside it.
     Script,
+    /// A ROM update that holds only what changed; see [`skyward_delta`].
+    Delta,
     /// A system to install beside the installed one.
     System(skyward_systems::package::Contents),
     Unknown,
@@ -117,9 +124,12 @@ impl Metadata {
 /// Tell what `file` holds from its first bytes and, for a zip, its
 /// directory.
 pub fn identify<R: Read + Seek>(mut file: R) -> Result<Package> {
-    let mut head = Vec::with_capacity(ZIP_MAGIC.len());
-    (&mut file).take(ZIP_MAGIC.len() as u64).read_to_end(&mut head).context("read the package's first bytes")?;
-    if head != ZIP_MAGIC {
+    let mut head = Vec::with_capacity(MAGIC.len());
+    (&mut file).take(MAGIC.len() as u64).read_to_end(&mut head).context("read the package's first bytes")?;
+    if head == MAGIC {
+        return Ok(Package::Delta);
+    }
+    if !head.starts_with(ZIP_MAGIC) {
         let len = file.seek(SeekFrom::End(0)).context("find the package's size")?;
         return image::open(&mut file, len).map(Package::Image);
     }
@@ -137,6 +147,12 @@ pub fn identify<R: Read + Seek>(mut file: R) -> Result<Package> {
         return Ok(Package::Script);
     }
     Ok(Package::Unknown)
+}
+
+/// Whether the zip that installs itself in `file` installs a whole ROM.
+pub fn whole_rom<R: Read + Seek>(file: R) -> Result<bool> {
+    let zip = ZipArchive::new(file).context("read the zip directory")?;
+    Ok(zip.index_for_name(WHOLE_ROM).is_some())
 }
 
 fn update<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Update> {
@@ -381,7 +397,15 @@ METADATA_SIZE=1024
     #[test]
     fn script_zips_compressed_payloads_and_other_files_are_told_apart() {
         let script = zip_with(&[("META-INF/com/google/android/update-binary", b"#!/sbin/sh\n", CompressionMethod::Deflated)]);
-        assert_eq!(identify(Cursor::new(script)).unwrap(), Package::Script);
+        assert_eq!(identify(Cursor::new(&script)).unwrap(), Package::Script);
+        assert!(!whole_rom(Cursor::new(script)).unwrap(), "such as a kernel's");
+        let rom = zip_with(&[
+            ("META-INF/com/google/android/update-binary", b"#!/sbin/sh\n", CompressionMethod::Deflated),
+            ("dynamic_partitions_op_list", b"remove_all_groups\n", CompressionMethod::Deflated),
+        ]);
+        assert!(whole_rom(Cursor::new(rom)).unwrap());
+        assert_eq!(identify(Cursor::new([MAGIC, &[0; 60][..]].concat())).unwrap(), Package::Delta);
+        assert_eq!(identify(Cursor::new(MAGIC)).unwrap(), Package::Delta, "cut short, which reading it tells");
         let squeezed = zip_with(&[
             ("payload.bin", &[7u8; 4096], CompressionMethod::Deflated),
             ("payload_properties.txt", PROPERTIES_TEXT.as_bytes(), CompressionMethod::Stored),

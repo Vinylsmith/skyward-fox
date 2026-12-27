@@ -3,9 +3,9 @@
 
 use anyhow::{ensure, Context, Result};
 use skyward_lp::Store;
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 pub trait Phone: Sync {
@@ -14,7 +14,7 @@ pub trait Phone: Sync {
     fn super_device(&self) -> &Self::Disk;
 
     /// The partition `name`, which lies outside super.
-    fn raw(&self, name: &str) -> Result<&Self::Disk>;
+    fn raw(&self, name: &str) -> Result<impl Deref<Target = Self::Disk>>;
 
     fn note(&self) -> Result<Option<Vec<u8>>>;
 
@@ -28,28 +28,31 @@ pub trait Phone: Sync {
     fn hold(&self, hold: bool) -> Result<()>;
 }
 
+/// Where the partition of a name is.
+type Find = dyn Fn(&str) -> Result<PathBuf> + Sync;
+
 /// A phone's block devices, or files that stand for them.
 pub struct Files {
     super_device: File,
-    raw: BTreeMap<String, File>,
+    find: Box<Find>,
     note: PathBuf,
     hold: Box<dyn Fn(bool) -> Result<()> + Sync>,
 }
 
+fn open(path: &Path) -> Result<File> {
+    OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {}", path.display()))
+}
+
 impl Files {
-    pub fn open<'a>(
+    /// `find` says where a partition outside super is, or why it is not to
+    /// be written.
+    pub fn open(
         super_device: &Path,
-        raw: impl IntoIterator<Item = (&'a str, &'a Path)>,
+        find: impl Fn(&str) -> Result<PathBuf> + Sync + 'static,
         note: &Path,
         hold: impl Fn(bool) -> Result<()> + Sync + 'static,
     ) -> Result<Files> {
-        let open = |path: &Path| OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {}", path.display()));
-        Ok(Files {
-            super_device: open(super_device)?,
-            raw: raw.into_iter().map(|(name, path)| Ok((name.to_owned(), open(path)?))).collect::<Result<_>>()?,
-            note: note.to_owned(),
-            hold: Box::new(hold),
-        })
+        Ok(Files { super_device: open(super_device)?, find: Box::new(find), note: note.to_owned(), hold: Box::new(hold) })
     }
 }
 
@@ -60,8 +63,8 @@ impl Phone for Files {
         &self.super_device
     }
 
-    fn raw(&self, name: &str) -> Result<&File> {
-        self.raw.get(name).with_context(|| format!("the phone's {name} is not known"))
+    fn raw(&self, name: &str) -> Result<impl Deref<Target = File>> {
+        Ok(Box::new(open(&(self.find)(name)?)?))
     }
 
     fn note(&self) -> Result<Option<Vec<u8>>> {
