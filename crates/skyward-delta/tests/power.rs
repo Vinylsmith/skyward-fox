@@ -10,6 +10,7 @@ use skyward_delta::format::Delta;
 use skyward_delta::make::make;
 use skyward_delta::plan::Refused;
 use skyward_delta::rom::Rom;
+use skyward_delta::sign::Trust;
 use std::io::Cursor;
 use std::sync::atomic::Ordering;
 
@@ -35,7 +36,7 @@ fn update(old: &Rom, new: &Rom) -> Vec<u8> {
 }
 
 fn put(phone: &Fake, update: &[u8]) -> anyhow::Result<()> {
-    install(phone, &mut Delta::open(Cursor::new(update), None)?, &|_, _| {}).map(|_| ())
+    install(phone, &mut Delta::open(Cursor::new(update), Trust::Anyone)?, &|_, _| {}).map(|_| ())
 }
 
 /// Start the phone as often as it takes to come through, the power going

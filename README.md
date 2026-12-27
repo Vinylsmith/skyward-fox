@@ -117,7 +117,8 @@ waits to be merged, super and the logical partitions in it are not flashed.
 The Galaxy S20 FE has no A/B slots: Skyward installs, flashes images and backs up there by each partition's own
 name, and it is flashed with Odin or Heimdall in Download mode (`scripts/pack-odin.sh`). Its data partition is not
 decrypted yet. There it also installs a ROM update that holds only what changed since the installed ROM, a file that
-`skyward-delta make` makes from two ROM zips; the installed ROM stays whole until the new one is.
+`skyward-delta make` makes from two ROM zips and `skyward-delta sign` signs; the installed ROM stays whole until the
+new one is.
 
 ### 🚧 Under construction
 

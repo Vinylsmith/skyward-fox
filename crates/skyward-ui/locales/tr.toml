@@ -365,6 +365,7 @@ other_skyward = "Bu Skyward imajı {device} için hazırlanmış, bu telefon ise
 other_serial = "Bu paket yalnızca belirli seri numaralarına sahip cihazlar içindir ve bu telefon onlardan biri değil."
 incremental_send = "Artımlı OTA paketi yüklenemez. Tam OTA paketi gönderin."
 incremental_choose = "Artımlı OTA paketi yüklenemez. Tam OTA paketi seçin."
+untrusted = "Bu güncelleme, bu Skyward'ın güvendiği bir anahtarla imzalanmamış ya da imzalandıktan sonra değiştirilmiş."
 other_rom = "Bu güncelleme, yüklü olandan farklı bir sistem sürümünden başlıyor. Tam sistem paketini yükleyin."
 same_rom = "Bu güncellemenin getireceği sistem zaten yüklü."
 no_super_room = "super içinde bu güncelleme için yeterli boş alan yok. Tam sistem paketini yükleyin."

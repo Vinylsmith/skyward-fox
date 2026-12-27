@@ -362,6 +362,7 @@ other_skyward = "這個 Skyward 映像檔適用於 {device}，本機為 {codenam
 other_serial = "這個更新檔僅適用於指定序號的裝置，不包括本機。"
 incremental_send = "無法安裝增量更新檔，請傳送完整更新檔。"
 incremental_choose = "無法安裝增量更新檔，請選擇完整更新檔。"
+untrusted = "此更新未使用此 Skyward 信任的金鑰簽署，或在簽署後遭到修改。"
 other_rom = "此更新所依據的系統版本與已安裝的不同，請安裝完整系統套件。"
 same_rom = "此更新對應的系統已經安裝。"
 no_super_room = "super 的剩餘空間不足以安裝此更新，請安裝完整系統套件。"

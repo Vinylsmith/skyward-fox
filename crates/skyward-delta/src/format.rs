@@ -3,10 +3,11 @@
 //!
 //! The head is named by its SHA-256, and holds the SHA-256 of every chunk
 //! of blocks and of every partition, so whoever vouches for that one number
-//! vouches for all of the update. Nothing of a file is used that has not
+//! vouches for all of the update; [`crate::sign`] is how. Nothing of a file is used that has not
 //! been held against it, and no number in it is believed: a head that says
 //! anything that does not fit together is turned down whole.
 
+use crate::sign::{self, Trust, SIGNATURES_MOST};
 use crate::BLOCK;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -16,11 +17,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 /// What an update's file starts with.
 pub const MAGIC: &[u8; 8] = b"SKYDELTA";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
-/// What comes before the head: the magic, the version, how long the head is
-/// compressed and not, four bytes of nothing, and its SHA-256.
-const BEFORE_HEAD: usize = 56;
+/// How long what comes before the head is.
+const BEFORE_HEAD: usize = 56 + SIGNATURES_MOST;
 
 /// The longest head that is read, compressed or not.
 const HEAD_MOST: usize = 32 << 20;
@@ -282,20 +282,59 @@ impl Verity {
     }
 }
 
-/// Write `head`, which the chunks follow, and give what names it.
+/// What comes before the head: the magic, the version, how long the head is
+/// compressed and not, how long the signatures are, the head's SHA-256, and
+/// room for the signatures, zeros past their end.
+pub(crate) struct Before {
+    packed: u32,
+    raw: u32,
+    name: Sum,
+    /// Empty where there are none.
+    pub signatures: Vec<u8>,
+}
+
+impl Before {
+    pub fn read(from: &mut impl Read) -> Result<Before> {
+        let mut before = [0; BEFORE_HEAD];
+        from.read_exact(&mut before).context("the file ends before its head")?;
+        ensure!(&before[..8] == MAGIC, "the file is no Skyward update");
+        let number = |i: usize| u32::from_le_bytes(before[8 + i * 4..12 + i * 4].try_into().expect("four bytes"));
+        ensure!(number(0) == VERSION, "the update is of version {}, and version {VERSION} is known", number(0));
+        let (packed, raw, signature) = (number(1), number(2), number(3) as usize);
+        ensure!(packed as usize <= HEAD_MOST && raw as usize <= HEAD_MOST, "the head takes {packed} bytes, {raw} unpacked");
+        let fits = signature <= SIGNATURES_MOST && before[56 + signature..].iter().all(|b| *b == 0);
+        ensure!(fits, "the file says something unknown before its head");
+        let name = Sum(before[24..56].try_into().expect("32 bytes"));
+        Ok(Before { packed, raw, name, signatures: before[56..56 + signature].to_vec() })
+    }
+
+    pub fn write(&self, to: &mut impl Write) -> Result<()> {
+        let mut before = [0; BEFORE_HEAD];
+        before[..8].copy_from_slice(MAGIC);
+        before[8..20].copy_from_slice(&self.signed()[..12]);
+        before[20..24].copy_from_slice(&(self.signatures.len() as u32).to_le_bytes());
+        before[24..56].copy_from_slice(&self.name.0);
+        before[56..56 + self.signatures.len()].copy_from_slice(&self.signatures);
+        Ok(to.write_all(&before)?)
+    }
+
+    /// All of it but the signatures, which are of this.
+    pub fn signed(&self) -> Vec<u8> {
+        [&VERSION.to_le_bytes()[..], &self.packed.to_le_bytes(), &self.raw.to_le_bytes(), &self.name.0].concat()
+    }
+}
+
+/// Write `head`, which the chunks follow, and give what names it. Nobody
+/// has signed it yet.
 pub fn write_head(to: &mut impl Write, head: &Head) -> Result<Sum> {
     head.check()?;
     let raw = serde_json::to_vec(head)?;
     let packed = zstd::bulk::compress(&raw, 19)?;
     ensure!(raw.len() <= HEAD_MOST, "the head takes {} bytes", raw.len());
-    let sum = Sum::of(&packed);
-    to.write_all(MAGIC)?;
-    for number in [VERSION, packed.len() as u32, raw.len() as u32, 0] {
-        to.write_all(&number.to_le_bytes())?;
-    }
-    to.write_all(&sum.0)?;
+    let name = Sum::of(&packed);
+    Before { packed: packed.len() as u32, raw: raw.len() as u32, name, signatures: Vec::new() }.write(to)?;
     to.write_all(&packed)?;
-    Ok(sum)
+    Ok(name)
 }
 
 /// An update as it is read, from its first byte to its last.
@@ -304,6 +343,8 @@ pub struct Delta<R> {
     pub head: Head,
     /// What names it: the SHA-256 of its head.
     pub name: Sum,
+    /// Whether it has signatures, whoever's they are.
+    pub signed: bool,
     next: usize,
 }
 
@@ -323,27 +364,25 @@ impl<R: Read + Seek> Delta<R> {
 }
 
 impl<R: Read> Delta<R> {
-    /// Read the head of the update `from` holds, which has to be the one
-    /// `wanted` names, where it does.
-    pub fn open(mut from: R, wanted: Option<Sum>) -> Result<Delta<R>> {
-        let mut before = [0; BEFORE_HEAD];
-        from.read_exact(&mut before).context("the file ends before its head")?;
-        ensure!(&before[..8] == MAGIC, "the file is no Skyward update");
-        let number = |i: usize| u32::from_le_bytes(before[8 + i * 4..12 + i * 4].try_into().expect("four bytes"));
-        ensure!(number(0) == VERSION, "the update is of version {}, and version {VERSION} is known", number(0));
-        let (packed, raw) = (number(1) as usize, number(2) as usize);
-        ensure!(packed <= HEAD_MOST && raw <= HEAD_MOST, "the head takes {packed} bytes, {raw} unpacked");
-        ensure!(number(3) == 0, "the file says something unknown before its head");
-        let name = Sum(before[24..].try_into().expect("32 bytes"));
-        ensure!(wanted.is_none_or(|w| w == name), "the update is {name}, not the one asked for");
-        let mut head = vec![0; packed];
+    /// Read the head of the update `from` holds, once `trust` has been
+    /// found to vouch for it: an error that is a [`sign::Untrusted`] says
+    /// nobody does.
+    pub fn open(mut from: R, trust: Trust) -> Result<Delta<R>> {
+        let before = Before::read(&mut from)?;
+        match trust {
+            Trust::Signed(keys) => sign::verify(&before, keys)?,
+            Trust::Named(name) => ensure!(before.name == name, "the update is {}, not the one asked for", before.name),
+            Trust::Anyone => {}
+        }
+        let (name, raw) = (before.name, before.raw as usize);
+        let mut head = vec![0; before.packed as usize];
         from.read_exact(&mut head).context("the file ends inside its head")?;
         ensure!(Sum::of(&head) == name, "the head is damaged");
         let head = zstd::bulk::decompress(&head, raw).context("unpack the head")?;
         ensure!(head.len() == raw, "the head is {} bytes long and says {raw}", head.len());
         let head: Head = serde_json::from_slice(&head).context("read the head")?;
         head.check().context("the head does not fit together")?;
-        Ok(Delta { from, head, name, next: 0 })
+        Ok(Delta { from, head, name, signed: !before.signatures.is_empty(), next: 0 })
     }
 
     /// The next chunk's blocks, held against their SHA-256; none past the
@@ -365,7 +404,7 @@ impl<R: Read> Delta<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn head() -> Head {
@@ -390,6 +429,22 @@ mod tests {
             raw: vec![Raw { name: "boot".into(), blocks: 3, sha256: sum }],
             chunks: vec![Chunk { blocks: 30, stored: 9, sha256: sum }],
         }
+    }
+
+    fn blocks() -> Vec<u8> {
+        (0..30 * BLOCK).map(|i| (i / BLOCK) as u8).collect()
+    }
+
+    /// An update, unsigned, and its name.
+    pub fn file() -> (Vec<u8>, Sum) {
+        let blocks = blocks();
+        let stored = zstd::bulk::compress(&blocks, 3).unwrap();
+        let mut head = head();
+        head.chunks = vec![Chunk { blocks: 30, stored: stored.len() as u64, sha256: Sum::of(&blocks) }];
+        let mut file = Vec::new();
+        let name = write_head(&mut file, &head).unwrap();
+        file.extend(&stored);
+        (file, name)
     }
 
     #[test]
@@ -434,35 +489,34 @@ mod tests {
 
     #[test]
     fn an_update_reads_back_as_written_or_not_at_all() {
-        let blocks: Vec<u8> = (0..30 * BLOCK).map(|i| (i / BLOCK) as u8).collect();
-        let stored = zstd::bulk::compress(&blocks, 3).unwrap();
-        let mut head = head();
-        head.chunks = vec![Chunk { blocks: 30, stored: stored.len() as u64, sha256: Sum::of(&blocks) }];
-        let mut file = Vec::new();
-        let name = write_head(&mut file, &head).unwrap();
-        file.extend(&stored);
+        let (mut file, name) = file();
         let read = |file: &[u8], wanted| -> Result<(Head, Vec<u8>)> {
-            let mut delta = Delta::open(file, wanted)?;
+            let mut delta = Delta::open(file, Trust::Named(wanted))?;
             let mut all = Vec::new();
             while let Some(chunk) = delta.chunk()? {
                 all.extend(chunk);
             }
             Ok((delta.head, all))
         };
-        let whole = (head, blocks);
-        assert_eq!(read(&file, Some(name)).unwrap(), whole);
-        assert!(read(&file, Some(Sum([0; 32]))).is_err(), "another update than the one asked for");
+        let whole = read(&file, name).unwrap();
+        assert_eq!(whole.1, blocks());
+        assert_eq!(Head { chunks: head().chunks, ..whole.0.clone() }, head());
+        let stored = whole.0.chunks[0].stored as usize;
+        assert!(read(&file, Sum([0; 32])).is_err(), "another update than the one asked for");
         for at in 0..file.len() {
             for flip in [1, 0x80] {
                 let mut changed = file.clone();
                 changed[at] ^= flip;
-                // A bit zstd has no use for may change, and nothing with it.
-                let read = read(&changed, Some(name));
-                assert!(read.is_err() || at >= file.len() - stored.len() && read.unwrap() == whole, "byte {at} of {} changed", file.len());
+                // Asked for by name, the signatures count for nothing, and
+                // a bit zstd has no use for may change: nothing else with
+                // either.
+                let free = (20..24).contains(&at) || (56..BEFORE_HEAD).contains(&at) || at >= file.len() - stored;
+                let read = read(&changed, name);
+                assert!(read.is_err() || free && read.unwrap() == whole, "byte {at} of {} changed", file.len());
             }
-            assert!(read(&file[..at], Some(name)).is_err(), "cut off at {at}");
+            assert!(read(&file[..at], name).is_err(), "cut off at {at}");
         }
         file.push(0);
-        assert!(read(&file, Some(name)).is_err(), "a byte too many");
+        assert!(read(&file, name).is_err(), "a byte too many");
     }
 }

@@ -423,6 +423,7 @@ other_skyward = "This Skyward image is for {device}, and this phone is {codename
 other_serial = "This package is only for devices with certain serial numbers, and this phone isn't one of them."
 incremental_send = "An incremental OTA package can't be installed. Send a full OTA package."
 incremental_choose = "An incremental OTA package can't be installed. Choose a full OTA package."
+untrusted = "This update isn't signed with a key this Skyward trusts, or was changed after it was signed."
 other_rom = "This update starts from another version of the system than the installed one. Install the full system package."
 same_rom = "The system this update is for is installed already."
 no_super_room = "super has too little free space for this update. Install the full system package."

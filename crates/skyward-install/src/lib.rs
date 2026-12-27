@@ -262,6 +262,9 @@ pub enum Refusal {
     /// An incremental package, which needs snapshots that recovery cannot
     /// make on a Virtual A/B phone.
     Incremental,
+    /// A ROM update that holds only what changed and is not signed with a
+    /// key this recovery takes them signed with, or was changed since.
+    Untrusted,
     /// A ROM update that holds only what changed since a ROM that is not
     /// the installed one.
     OtherRom,

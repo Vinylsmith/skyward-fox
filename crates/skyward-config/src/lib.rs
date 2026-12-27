@@ -121,6 +121,10 @@ pub struct DeviceConfig {
     /// releases are not among upstream's. None: upstream's, by version.
     #[serde(default)]
     pub releases: Option<Releases>,
+    /// The keys this phone takes ROM updates that hold only what changed
+    /// signed with, any one pair of them. None: it takes no such update.
+    #[serde(default)]
+    pub rom_updates: Vec<UpdateKey>,
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
@@ -138,6 +142,16 @@ pub struct DeviceConfig {
     /// nothing is written there for it.
     #[serde(default)]
     pub keep_last_start: bool,
+}
+
+/// Two public keys an update has to be signed with, both of them, each the
+/// base64 of its SubjectPublicKeyInfo in DER.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateKey {
+    pub p256: String,
+    /// One no quantum computer is known to break (FIPS 204).
+    pub ml_dsa_87: String,
 }
 
 /// Releases of Skyward for one phone, in a repository of their own on

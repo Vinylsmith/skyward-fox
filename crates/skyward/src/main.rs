@@ -1416,8 +1416,9 @@ fn identify(path: &Path) -> Result<()> {
         Package::Script => println!("a zip that installs itself with a script"),
         Package::Delta => {
             let file = std::io::BufReader::new(std::fs::File::open(path)?);
-            let head = skyward_delta::format::Delta::open(file, None)?.head;
-            println!("a ROM update that holds only what changed, for {}: from {} to {}", head.device, head.from, head.to);
+            let delta = skyward_delta::format::Delta::open(file, skyward_delta::sign::Trust::Anyone)?;
+            let (head, signed) = (&delta.head, if delta.signed { "signed" } else { "not signed" });
+            println!("a ROM update that holds only what changed, for {}: from {} to {}, {signed}", head.device, head.from, head.to);
         }
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);

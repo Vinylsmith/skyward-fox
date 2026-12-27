@@ -643,7 +643,7 @@ fn main() -> Result<()> {
     let adding = |app: &mut App, name: &str, security: Security, field: Field, choosing: bool| {
         app.state.adding = Some(Adding { name: name.into(), security, field, choosing });
     };
-    let pages: [PageShot; 250] = [
+    let pages: [PageShot; 251] = [
         ("11-install-light-locked", Screen::Install, false, &|app| {
             app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: false };
         }),
@@ -718,6 +718,9 @@ fn main() -> Result<()> {
         }),
         ("20-install-changes-dark-installed", Screen::Installing, true, &|app| {
             from_storage(app, Install::Finished { outcome: Outcome::Updated { version: "bkg-b7398255".into() }, damage: None });
+        }),
+        ("20-install-changes-dark-untrusted", Screen::Installing, true, &|app| {
+            from_storage(app, Install::Finished { outcome: Outcome::Refused(Refusal::Untrusted), damage: None });
         }),
         ("20-install-changes-light-other-rom", Screen::Installing, false, &|app| {
             from_storage(app, Install::Finished { outcome: Outcome::Refused(Refusal::OtherRom), damage: None });

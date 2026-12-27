@@ -8,7 +8,9 @@ use skyward_block::{fstab, guard, mount, BY_NAME};
 use skyward_delta::apply::{self, Ended};
 use skyward_delta::phone::Files;
 use skyward_sys::{bcb, kmsg};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// The folder in the cache partition where the note of the last update is,
@@ -21,6 +23,7 @@ const NOTE: &str = "note";
 /// super not in use.
 pub fn phone() -> Result<Files> {
     guard::writes_allowed("updating the ROM")?;
+    note_kept()?;
     let super_device = Path::new(BY_NAME).join("super");
     writable(&super_device)?;
     let misc = bcb::misc();
@@ -49,6 +52,31 @@ fn writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether there is a folder for the note, which has to be the recovery's
+/// own: the note says what is written over super's metadata and the boot
+/// partition, and Android lets some of its apps write in the cache
+/// partition. None of them can make a folder that is root's.
+fn note_kept() -> Result<bool> {
+    let folder = Path::new(CACHE_POINT).join(FOLDER);
+    match fs::symlink_metadata(&folder) {
+        Ok(is) => {
+            let ours = is.is_dir() && is.uid() == 0 && is.mode() & 0o022 == 0;
+            ensure!(ours, "{} was not made by the recovery, and is not gone by", folder.display());
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("look at {}", folder.display())),
+    }
+}
+
+/// Take away what is where the note's folder goes, made by who knows whom.
+fn clear_folder() -> Result<()> {
+    let folder = Path::new(CACHE_POINT).join(FOLDER);
+    let is = fs::symlink_metadata(&folder).with_context(|| format!("look at {}", folder.display()))?;
+    let removed = if is.is_dir() { fs::remove_dir_all(&folder) } else { fs::remove_file(&folder) };
+    removed.with_context(|| format!("remove {}", folder.display()))
+}
+
 /// Mount the cache partition writable, with the folder for the note in it.
 /// A phone that has none keeps no note across a restart, and without one
 /// no update may switch anything.
@@ -57,7 +85,13 @@ pub fn note_folder() -> Result<()> {
     let cache = Path::new(CACHE_POINT);
     ensure!(mount::is_mount_point(cache)?, "the phone has no cache partition to keep the update's note in");
     let folder = cache.join(FOLDER);
-    fs::create_dir_all(&folder).with_context(|| format!("make {}", folder.display()))?;
+    let there = note_kept().or_else(|e| {
+        let _ = kmsg(&format!("{e:#}; it is made anew"));
+        clear_folder().map(|()| false)
+    })?;
+    if !there {
+        DirBuilder::new().mode(0o700).create(&folder).with_context(|| format!("make {}", folder.display()))?;
+    }
     File::open(cache).and_then(|d| d.sync_all()).with_context(|| format!("sync {}", cache.display()))
 }
 
@@ -105,7 +139,8 @@ pub fn settle(held: bool) -> Result<Option<Ended>> {
 
 /// The whole ROM was installed: what the last update left is of no use.
 pub fn forget() -> Result<()> {
-    if !Path::new(CACHE_POINT).join(FOLDER).exists() {
+    let there = note_kept().or_else(|_| clear_folder().map(|()| false))?;
+    if !there {
         return bcb::let_go(&bcb::misc());
     }
     apply::forget(&phone()?)

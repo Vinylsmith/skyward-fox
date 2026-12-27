@@ -395,6 +395,17 @@ METADATA_SIZE=1024
     }
 
     #[test]
+    fn the_keys_a_device_takes_rom_updates_signed_with_are_keys() {
+        for device in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../devices")).unwrap() {
+            let path = device.unwrap().path();
+            let Ok(config) = skyward_config::DeviceConfig::load(&path) else { continue };
+            for key in &config.rom_updates {
+                skyward_delta::sign::Key::from_base64(&key.p256, &key.ml_dsa_87).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            }
+        }
+    }
+
+    #[test]
     fn script_zips_compressed_payloads_and_other_files_are_told_apart() {
         let script = zip_with(&[("META-INF/com/google/android/update-binary", b"#!/sbin/sh\n", CompressionMethod::Deflated)]);
         assert_eq!(identify(Cursor::new(&script)).unwrap(), Package::Script);

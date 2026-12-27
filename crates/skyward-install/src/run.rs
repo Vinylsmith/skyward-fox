@@ -661,6 +661,7 @@ fn install_served<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: 
 /// the switch from one to the other brings the phone back here, where
 /// [`crate::delta::settle`] ends it.
 fn install_delta(ctx: &mut Context) -> Result<Done> {
+    use skyward_delta::sign::{Key, Trust, Untrusted};
     use skyward_delta::{apply, format::Delta, plan::Refused};
     let refused = |r| Ok(Done::Decided(Outcome::Refused(r)));
     if skyward_vab::current_slot()?.is_some() {
@@ -669,15 +670,24 @@ fn install_delta(ctx: &mut Context) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return refused(refusal);
     }
-    // It carries its own sums, which hold it against damage, and no
-    // signature, which would say who made it.
-    if ctx.options.signed {
-        return refused(Refusal::Unsigned);
-    }
+    // Whatever the switch for zips says, only an update the phone's own
+    // keys vouch for is so much as unpacked: it is installed with no one
+    // at the screen where the system asks for it.
+    let config = skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG))?;
+    let keys = config.rom_updates.iter().map(|k| Key::from_base64(&k.p256, &k.ml_dsa_87)).collect::<Result<Vec<_>>>()?;
     let file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the update")?);
-    let mut delta = Delta::open(file, None).context("read the update")?;
+    let mut delta = match Delta::open(file, Trust::Signed(&keys)) {
+        Ok(delta) => delta,
+        Err(e) => match e.downcast::<Untrusted>() {
+            Ok(why) => {
+                let _ = kmsg(&format!("install: {why}"));
+                return refused(Refusal::Untrusted);
+            }
+            Err(e) => return Err(e.context("read the update")),
+        },
+    };
     let _ = kmsg(&format!("install: from {} to {}, for {}", delta.head.from, delta.head.to, delta.head.device));
-    if delta.head.device != own_codename()? {
+    if delta.head.device != config.device.codename {
         return refused(Refusal::OtherDevice(delta.head.device.clone()));
     }
     let version = delta.head.to.clone();

@@ -8,6 +8,7 @@ use skyward_delta::format::{Delta, Head, Run};
 use skyward_delta::make::make;
 use skyward_delta::plan::{Plan, Refused};
 use skyward_delta::rom::Rom;
+use skyward_delta::sign::Trust;
 use skyward_delta::BLOCK;
 use skyward_lp::{Partition, ATTR_READONLY};
 use std::io::Cursor;
@@ -20,7 +21,7 @@ fn update(old: &Rom, new: &Rom) -> (Head, Vec<u8>) {
 }
 
 fn put(phone: &Fake, update: &[u8]) -> anyhow::Result<skyward_delta::apply::Report> {
-    install(phone, &mut Delta::open(Cursor::new(update), None)?, &|_, _| {})
+    install(phone, &mut Delta::open(Cursor::new(update), Trust::Anyone)?, &|_, _| {})
 }
 
 fn refused(error: anyhow::Error) -> Refused {

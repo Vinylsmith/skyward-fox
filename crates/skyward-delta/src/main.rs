@@ -7,11 +7,13 @@ use skyward_delta::format::{Delta, Head, Run, Span, Sum};
 use skyward_delta::make::{install_whole, make, told_apart};
 use skyward_delta::phone::{Files, Phone};
 use skyward_delta::rom::Rom;
+use skyward_delta::sign::{self, Key, Trust};
 use skyward_delta::view::View;
 use skyward_delta::BLOCK;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,34 @@ enum What {
         #[arg(long, default_value_t = 22)]
         level: i32,
     },
+    /// Sign an update, which no phone takes unsigned, in place. Only
+    /// `openssl` (3.5 or later) reads the private keys, all in PEM; the
+    /// public ones are what the signatures are held against.
+    Sign {
+        update: PathBuf,
+        /// The private P-256 key.
+        #[arg(long)]
+        p256: PathBuf,
+        /// The private ML-DSA-87 key, which `openssl genpkey -algorithm
+        /// ML-DSA-87` makes.
+        #[arg(long)]
+        ml_dsa: PathBuf,
+        #[command(flatten)]
+        public: Public,
+    },
+    /// Say what a device's configuration holds to take updates signed with
+    /// the private keys of these.
+    Keys {
+        #[command(flatten)]
+        public: Public,
+    },
+    /// Hold an update's signatures against these keys, and the rest of it
+    /// against them.
+    Verify {
+        update: PathBuf,
+        #[command(flatten)]
+        public: Public,
+    },
     /// Say what an update holds.
     Show { update: PathBuf },
     /// Lay a ROM out in a file as large as the phone's super, and its other
@@ -56,6 +86,30 @@ enum What {
     Undo { phone: PathBuf },
     /// Hold what is installed against a ROM, byte for byte.
     Same { phone: PathBuf, rom: PathBuf },
+}
+
+/// Two public keys, in PEM.
+#[derive(clap::Args)]
+struct Public {
+    #[arg(long)]
+    p256_public: PathBuf,
+    #[arg(long)]
+    ml_dsa_public: PathBuf,
+}
+
+impl Public {
+    fn base64(&self) -> Result<[String; 2]> {
+        let read = |path: &Path| {
+            let pem = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            sign::base64_of_pem(&pem).with_context(|| path.display().to_string())
+        };
+        Ok([read(&self.p256_public)?, read(&self.ml_dsa_public)?])
+    }
+
+    fn key(&self) -> Result<Key> {
+        let [p256, ml_dsa] = self.base64()?;
+        Key::from_base64(&p256, &ml_dsa)
+    }
 }
 
 fn megabytes(blocks: u64) -> f64 {
@@ -97,6 +151,27 @@ fn phone(dir: &Path) -> Result<Files> {
     };
     let raw = dir.to_owned();
     Files::open(&dir.join("super"), move |name| Ok(raw.join(format!("{name}.raw"))), &dir.join("note"), hold)
+}
+
+fn sign(update: &Path, p256: &Path, ml_dsa: &Path, public: &Public) -> Result<()> {
+    let key = public.key()?;
+    let mut file = File::options().read(true).write(true).open(update).with_context(|| format!("open {}", update.display()))?;
+    // openssl signs with ML-DSA only what is in a file.
+    let told = update.with_added_extension("to-sign");
+    std::fs::write(&told, sign::message(&mut file)?).with_context(|| format!("write {}", told.display()))?;
+    let openssl = |what: &[&str], key: &Path, input: &[&str]| -> Result<Vec<u8>> {
+        let made = Command::new("openssl").args(what).arg(key).args(input).arg(&told).stderr(Stdio::inherit()).output().context("start openssl")?;
+        ensure!(made.status.success(), "openssl did not sign with {}: {}", key.display(), made.status);
+        Ok(made.stdout)
+    };
+    let signed = openssl(&["dgst", "-sha256", "-sign"], p256, &[])
+        .and_then(|p256| Ok((p256, openssl(&["pkeyutl", "-sign", "-rawin", "-inkey"], ml_dsa, &["-in"])?)));
+    std::fs::remove_file(&told).with_context(|| format!("remove {}", told.display()))?;
+    let (p256, ml_dsa) = signed?;
+    sign::put(&mut file, &p256, &ml_dsa, &key)?;
+    file.sync_all()?;
+    println!("{} is signed", update.display());
+    Ok(())
 }
 
 fn lay(rom: &Path, dir: &Path) -> Result<()> {
@@ -145,8 +220,8 @@ fn main() -> Result<()> {
             eprintln!("  {}%", done * 100 / total.max(1));
         }
     };
-    let update = |path: &Path, name| -> Result<_> {
-        Delta::open(BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?), name)
+    let update = |path: &Path, trust: Trust| -> Result<_> {
+        Delta::open(BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?), trust)
     };
     match Args::parse().what {
         What::Make { old, new, update, work, level } => {
@@ -160,13 +235,25 @@ fn main() -> Result<()> {
             show(name, &head);
             ensure!(told_apart(&head), "the phone could not tell the two ROMs apart");
         }
+        What::Sign { update, p256, ml_dsa, public } => sign(&update, &p256, &ml_dsa, &public)?,
+        What::Keys { public } => {
+            public.key()?;
+            let [p256, ml_dsa] = public.base64()?;
+            println!("[[rom_updates]]\np256 = \"{p256}\"\nml_dsa_87 = \"{ml_dsa}\"");
+        }
+        What::Verify { update: path, public } => {
+            let mut delta = update(&path, Trust::Signed(&[public.key()?]))?;
+            delta.prove(|_| {})?;
+            println!("{} is signed with these keys, and whole", delta.name);
+        }
         What::Show { update: path } => {
-            let delta = update(&path, None)?;
+            let delta = update(&path, Trust::Anyone)?;
             show(delta.name, &delta.head);
+            println!("  {}", if delta.signed { "signed; `verify` says whether with your keys" } else { "not signed" });
         }
         What::Lay { rom, phone } => lay(&rom, &phone)?,
         What::Install { phone: dir, update: path, name } => {
-            let report = apply::install(&phone(&dir)?, &mut update(&path, name)?, &tell)?;
+            let report = apply::install(&phone(&dir)?, &mut update(&path, name.map_or(Trust::Anyone, Trust::Named))?, &tell)?;
             println!(
                 "{} installed: {:.1} MB stayed, {:.1} came, {:.1} copied, {:.1} made; {} extents",
                 report.version,

@@ -365,6 +365,7 @@ other_skyward = "Ảnh Skyward này dành cho {device}, còn điện thoại nà
 other_serial = "Gói này chỉ dành cho các thiết bị có số sê-ri nhất định, không gồm điện thoại này."
 incremental_send = "Không thể cài gói OTA gia tăng. Hãy gửi gói OTA đầy đủ."
 incremental_choose = "Không thể cài gói OTA gia tăng. Hãy chọn gói OTA đầy đủ."
+untrusted = "Bản cập nhật này không được ký bằng khóa mà Skyward này tin cậy, hoặc đã bị thay đổi sau khi ký."
 other_rom = "Bản cập nhật này dành cho một phiên bản hệ thống khác với phiên bản đã cài. Hãy cài gói hệ thống đầy đủ."
 same_rom = "Hệ thống của bản cập nhật này đã được cài."
 no_super_room = "super không đủ dung lượng trống cho bản cập nhật này. Hãy cài gói hệ thống đầy đủ."

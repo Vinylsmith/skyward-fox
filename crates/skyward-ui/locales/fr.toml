@@ -368,6 +368,7 @@ other_skyward = "Cette image Skyward est destinée à {device}, et ce téléphon
 other_serial = "Ce package est réservé aux appareils portant certains numéros de série, et ce téléphone n’en fait pas partie."
 incremental_send = "Un package OTA incrémentiel ne peut pas être installé. Envoyez un package OTA complet."
 incremental_choose = "Un package OTA incrémentiel ne peut pas être installé. Choisissez un package OTA complet."
+untrusted = "Cette mise à jour n’est pas signée avec une clé reconnue par ce Skyward, ou elle a été modifiée après sa signature."
 other_rom = "Cette mise à jour part d’une autre version du système que celle installée. Installez le package système complet."
 same_rom = "Le système de cette mise à jour est déjà installé."
 no_super_room = "super n’a pas assez d’espace libre pour cette mise à jour. Installez le package système complet."

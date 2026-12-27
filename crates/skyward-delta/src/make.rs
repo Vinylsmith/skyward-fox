@@ -2,6 +2,7 @@
 
 use crate::format::{sampled, write_head, Chunk, Delta, Head, Held, New, Raw, Run, Span, Sum, Verity, CHUNK_MOST};
 use crate::rom::{Image, Rom};
+use crate::sign::Trust;
 use crate::view::{push, within, View, AT_ONCE};
 use crate::{threads, verity, BLOCK};
 use anyhow::{ensure, Context, Result};
@@ -310,7 +311,7 @@ fn pack(brought: &[(&Image, Vec<Span>)], level: i32) -> Result<Vec<(Chunk, Vec<u
 /// Build the new ROM from the old one and the update at `path`, and hold
 /// every byte of it against the new ROM itself.
 fn prove(old: &Rom, new: &Rom, path: &Path, name: Sum) -> Result<()> {
-    let mut delta = Delta::open(BufReader::new(File::open(path)?), Some(name))?;
+    let mut delta = Delta::open(BufReader::new(File::open(path)?), Trust::Named(name))?;
     let head = delta.head.clone();
     let (mut chunk, mut used) = (Vec::new(), 0);
     let mut next = |buf: &mut [u8]| -> Result<()> {

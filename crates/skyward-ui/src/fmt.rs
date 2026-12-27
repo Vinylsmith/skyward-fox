@@ -900,6 +900,7 @@ pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &Time
         (Refusal::OtherSerial, _) => said(refused::OTHER_SERIAL),
         (Refusal::Incremental, true) => said(refused::INCREMENTAL_SEND),
         (Refusal::Incremental, false) => said(refused::INCREMENTAL_CHOOSE),
+        (Refusal::Untrusted, _) => said(refused::UNTRUSTED),
         (Refusal::OtherRom, _) => said(refused::OTHER_ROM),
         (Refusal::SameRom, _) => said(refused::SAME_ROM),
         (Refusal::NoSuperRoom, _) => said(refused::NO_SUPER_ROOM),

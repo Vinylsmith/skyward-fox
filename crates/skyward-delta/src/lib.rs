@@ -12,6 +12,7 @@
 //!
 //! - [`format`] is the file an update comes in.
 //! - [`make`] makes one from two ROMs, which [`rom`] reads.
+//! - [`sign`] says who vouches for one.
 //! - [`plan`] says where in super everything goes, before anything does.
 //! - [`apply`] does it, and undoes it.
 //! - [`verity`] works out what a partition's own check of itself takes,
@@ -23,6 +24,7 @@ pub mod make;
 pub mod phone;
 pub mod plan;
 pub mod rom;
+pub mod sign;
 pub mod verity;
 pub mod view;
 
