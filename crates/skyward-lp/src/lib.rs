@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::mem::size_of;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
@@ -124,6 +125,45 @@ const _: () = {
     assert!(size_of::<RawGroup>() == 48);
     assert!(size_of::<RawBlockDevice>() == 64);
 };
+
+/// Where a partition's bytes are kept: its block device, or a file that
+/// stands for one.
+pub trait Store: Sync {
+    fn size(&self) -> Result<u64>;
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()>;
+    /// Return once everything written so far outlasts a loss of power.
+    fn sync(&self) -> Result<()>;
+    /// Have what is read from here on come from the storage itself, not
+    /// from what memory still holds of what was written.
+    fn reread(&self) -> Result<()>;
+}
+
+impl Store for File {
+    fn size(&self) -> Result<u64> {
+        let mut file = self;
+        file.seek(SeekFrom::End(0)).context("find the size")
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.read_exact_at(buf, offset).with_context(|| format!("read {} bytes at {offset}", buf.len()))
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.write_all_at(buf, offset).with_context(|| format!("write {} bytes at {offset}", buf.len()))
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.sync_data().context("flush")
+    }
+
+    fn reread(&self) -> Result<()> {
+        self.sync()?;
+        let rc = unsafe { libc::posix_fadvise(self.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        ensure!(rc == 0, "drop what memory holds: {}", std::io::Error::from_raw_os_error(rc));
+        Ok(())
+    }
+}
 
 /// How the metadata copies are laid out at the start of super.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,10 +430,14 @@ fn align(device: &BlockDevice, sector: u64) -> Result<u64> {
 /// replaced by its backup, and the damage is listed in `damaged`.
 pub fn read(super_dev: &Path, slot: u32) -> Result<Metadata> {
     let file = File::open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
+    read_from(&file, slot).with_context(|| format!("read the metadata of {}", super_dev.display()))
+}
+
+/// [`read`], from wherever super is kept.
+pub fn read_from(store: &impl Store, slot: u32) -> Result<Metadata> {
     let at = |offset: u64, len: usize| -> Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset)
-            .with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
+        store.read_at(&mut buf, offset)?;
         Ok(buf)
     };
 
@@ -430,9 +474,14 @@ pub fn read(super_dev: &Path, slot: u32) -> Result<Metadata> {
 /// the metadata, its names taken as they are.
 pub fn read_image(path: &Path) -> Result<Metadata> {
     let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let geometry = data.get(..GEOMETRY_SIZE as usize).with_context(|| format!("{} ends inside its geometry", path.display()))?;
-    let geometry = Geometry::parse(geometry).with_context(|| format!("read the geometry of {}", path.display()))?;
-    parse_metadata(&geometry, &data[GEOMETRY_SIZE as usize..], None).with_context(|| format!("read the metadata of {}", path.display()))
+    from_image(&data).with_context(|| format!("read {}", path.display()))
+}
+
+/// [`read_image`], of what such a file holds.
+pub fn from_image(data: &[u8]) -> Result<Metadata> {
+    let geometry = data.get(..GEOMETRY_SIZE as usize).context("it ends inside its geometry")?;
+    let geometry = Geometry::parse(geometry).context("read the geometry")?;
+    parse_metadata(&geometry, &data[GEOMETRY_SIZE as usize..], None).context("read the metadata")
 }
 
 /// Read the metadata for `slot` out of an image of a whole super, which
@@ -455,40 +504,81 @@ pub fn is_geometry(block: &[u8]) -> bool {
 /// updates a partition table: where only one copy of a slot's metadata
 /// reads, or the two differ, they are first made the same, so that one of
 /// them reads at every moment of the writing; then the primary copy is
-/// written, and the backup after it.
+/// written, and the backup after it. A copy that holds `md` already is left
+/// as it is.
 pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
+    write_to(&file, md, slots).with_context(|| format!("write the metadata of {}", super_dev.display()))
+}
+
+/// [`write`], to wherever super is kept.
+pub fn write_to(store: &impl Store, md: &Metadata, slots: &[u32]) -> Result<()> {
     let blob = serialize(md)?;
-    let mut file = OpenOptions::new().read(true).write(true).open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
-    let size = file.seek(SeekFrom::End(0)).with_context(|| format!("find the size of {}", super_dev.display()))?;
-    let read = |file: &File, offset: u64, len: usize| -> Result<Vec<u8>> {
+    let size = store.size()?;
+    let read = |offset: u64, len: usize| -> Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset).with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
+        store.read_at(&mut buf, offset)?;
         Ok(buf)
     };
-    let put = |file: &File, offset: u64, bytes: &[u8]| -> Result<()> {
-        file.write_all_at(bytes, offset).with_context(|| format!("write {} bytes at {offset} in {}", bytes.len(), super_dev.display()))?;
-        file.sync_data().with_context(|| format!("flush {}", super_dev.display()))
+    let put = |offset: u64, bytes: &[u8]| -> Result<()> {
+        store.write_at(bytes, offset)?;
+        store.sync()
     };
-    let geometry = Geometry::parse(&read(&file, RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
-        .or_else(|_| Geometry::parse(&read(&file, RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
-        .with_context(|| format!("read the geometry of {}", super_dev.display()))?;
-    ensure!(geometry == md.geometry, "{} is laid out as {geometry:?}, and the metadata as {:?}", super_dev.display(), md.geometry);
+    let geometry = Geometry::parse(&read(RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
+        .or_else(|_| Geometry::parse(&read(RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
+        .context("read the geometry")?;
+    ensure!(geometry == md.geometry, "super is laid out as {geometry:?}, and the metadata as {:?}", md.geometry);
     let max = geometry.metadata_max_size as usize;
     ensure!(blob.len() <= max, "the metadata takes {} bytes, and a copy of it {max} at most", blob.len());
-    check(md, size).with_context(|| format!("the metadata does not fit {}", super_dev.display()))?;
+    check(md, size).context("the metadata does not fit super")?;
     for &slot in slots {
         ensure!(slot < geometry.metadata_slot_count, "metadata slot {slot} does not exist; super keeps {}", geometry.metadata_slot_count);
         let (primary, backup) = (geometry.primary_offset(slot), geometry.backup_offset(slot));
-        let (first, second) = (copy(&geometry, &read(&file, primary, max)?), copy(&geometry, &read(&file, backup, max)?));
+        let (first, second) = (copy(&geometry, &read(primary, max)?), copy(&geometry, &read(backup, max)?));
         match (&first, &second) {
-            (Some(first), second) if second.as_ref() != Some(first) => put(&file, backup, first)?,
-            (None, Some(second)) => put(&file, primary, second)?,
+            (Some(first), second) if second.as_ref() != Some(first) => put(backup, first)?,
+            (None, Some(second)) => put(primary, second)?,
             _ => {}
         }
-        put(&file, primary, &blob)?;
-        put(&file, backup, &blob)?;
+        for at in [primary, backup] {
+            if copy(&geometry, &read(at, max)?).as_ref() != Some(&blob) {
+                put(at, &blob)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Lay out a super that holds nothing yet as `md` says: its geometry, and
+/// `md` in every slot.
+pub fn format(store: &impl Store, md: &Metadata) -> Result<()> {
+    let mut raw = RawGeometry::new_zeroed();
+    raw.magic = U32::new(GEOMETRY_MAGIC);
+    raw.struct_size = U32::new(size_of::<RawGeometry>() as u32);
+    raw.metadata_max_size = U32::new(md.geometry.metadata_max_size);
+    raw.metadata_slot_count = U32::new(md.geometry.metadata_slot_count);
+    raw.logical_block_size = U32::new(md.geometry.logical_block_size);
+    raw.checksum = sha256(raw.as_bytes());
+    let mut block = raw.as_bytes().to_vec();
+    block.resize(GEOMETRY_SIZE as usize, 0);
+    store.write_at(&vec![0; RESERVED_BYTES as usize], 0)?;
+    store.write_at(&block, RESERVED_BYTES)?;
+    store.write_at(&block, RESERVED_BYTES + GEOMETRY_SIZE)?;
+    store.sync()?;
+    write_to(store, md, &(0..md.geometry.metadata_slot_count).collect::<Vec<_>>())
+}
+
+/// `md` as one copy of it lies in super.
+pub fn to_bytes(md: &Metadata) -> Result<Vec<u8>> {
+    let blob = serialize(md)?;
+    let max = md.geometry.metadata_max_size as usize;
+    ensure!(blob.len() <= max, "the metadata takes {} bytes, and a copy of it {max} at most", blob.len());
+    Ok(blob)
+}
+
+/// What [`to_bytes`] gave, for a super laid out as `geometry`.
+pub fn from_bytes(geometry: &Geometry, bytes: &[u8]) -> Result<Metadata> {
+    parse_metadata(geometry, bytes, None)
 }
 
 /// The bytes of a metadata copy in `buf` that reads, its header and tables.

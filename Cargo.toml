@@ -12,6 +12,7 @@ members = [
     "crates/skyward-programs",
     "crates/skyward-ui",
     "crates/skyward-crypto",
+    "crates/skyward-delta",
     "crates/skyward-files",
     "crates/skyward-info",
     "crates/skyward-install",

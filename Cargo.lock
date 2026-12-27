@@ -2587,6 +2587,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyward-delta"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "brotli-decompressor",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "skyward-lp",
+ "tempfile",
+ "zip",
+ "zstd",
+]
+
+[[package]]
 name = "skyward-files"
 version = "0.6.1"
 dependencies = [
@@ -2649,6 +2666,7 @@ name = "skyward-lp"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "libc",
  "sha2 0.10.9",
  "zerocopy",
 ]

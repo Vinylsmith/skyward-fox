@@ -317,3 +317,28 @@ fn backup_metadata_stands_in_for_damaged_tables() {
     assert!(md.damaged[0].contains("bad tables checksum"));
     assert_eq!(md.partition("vendor_dlkm_b").unwrap().extents.len(), 3);
 }
+
+#[test]
+fn a_super_laid_out_anew_reads_back_and_is_not_written_where_it_says_so_already() {
+    let md = read(fixture(), 1).unwrap();
+    let mut md = skyward_lp::Metadata { geometry: Geometry { metadata_slot_count: 2, ..md.geometry }, ..md };
+    for partition in &mut md.partitions {
+        partition.extents.clear();
+    }
+    let path = std::env::temp_dir().join(format!("skyward-lp-anew-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    file.set_len(md.block_devices[0].size).unwrap();
+    drop(file);
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let only_read = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    skyward_lp::format(&file, &md).unwrap();
+    for slot in [0, 1] {
+        assert_eq!(skyward_lp::read_from(&file, slot).unwrap(), md);
+    }
+    assert_eq!(skyward_lp::from_bytes(&md.geometry, &skyward_lp::to_bytes(&md).unwrap()).unwrap(), md);
+
+    skyward_lp::write_to(&only_read, &md, &[0, 1]).unwrap();
+    md.partitions[0].attributes ^= ATTR_UPDATED;
+    assert!(skyward_lp::write_to(&only_read, &md, &[0, 1]).is_err());
+}

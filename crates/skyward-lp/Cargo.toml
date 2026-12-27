@@ -9,5 +9,6 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+libc = { workspace = true }
 sha2 = "0.10.9"
 zerocopy = { version = "0.8.63", features = ["derive"] }
