@@ -4,7 +4,10 @@
 //! on, each whatever the other does, and nothing with both off.
 
 use crate::{prop, set_prop, wait_prop};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,9 +79,30 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     set(config, timeout)
 }
 
+/// Tell a kernel that lets no USB drive in while the screen is locked that
+/// it is unlocked: `value` to its switch at `path`. The kernel turns down a
+/// value it does not know, which fails here; so does a switch that is not
+/// there, and no file is made in its place.
+pub fn unlock(path: &Path, value: &str) -> Result<()> {
+    let mut switch = OpenOptions::new().write(true).open(path).with_context(|| format!("open {}", path.display()))?;
+    switch.write_all(value.as_bytes()).with_context(|| format!("write {value} to {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kernel_is_told_only_through_a_switch_it_has() {
+        let dir = std::env::temp_dir().join(format!("skyward-usb-unlock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let switch = dir.join("usb_sl");
+        assert!(unlock(&switch, "SUNNY_WORK_MODE").is_err() && !switch.exists(), "no file is made where there is no switch");
+        std::fs::write(&switch, "").unwrap();
+        unlock(&switch, "SUNNY_WORK_MODE").unwrap();
+        assert_eq!(std::fs::read_to_string(&switch).unwrap(), "SUNNY_WORK_MODE");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_port_at_rest_offers_what_each_switch_says_whatever_the_other_does() {
