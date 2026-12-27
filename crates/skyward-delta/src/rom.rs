@@ -66,8 +66,12 @@ impl Rom {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut zip = Zip::new(BufReader::new(file)).with_context(|| format!("read {}", path.display()))?;
         let info = text(&mut zip, "build_info.txt")?;
-        let device = info.lines().find_map(|l| l.strip_prefix("device=")).context("the ROM names no device")?.to_owned();
-        let version = path.file_stem().context("the ROM has no name")?.to_string_lossy().into_owned();
+        let told = |what: &str| -> Result<String> {
+            let said = info.lines().find_map(|l| l.strip_prefix(what)?.strip_prefix('=')).map(str::trim);
+            Ok(said.filter(|s| !s.is_empty()).with_context(|| format!("the ROM names no {what}"))?.to_owned())
+        };
+        // The version is what the installed ROM calls itself (ro.unica.version), whatever its zip is named.
+        let (device, version) = (told("device")?, told("version")?);
         let empty = skyward_lp::from_image(&whole(&mut zip, "unsparse_super_empty.img")?).context("read the ROM's empty super")?;
 
         let mut partitions = Vec::new();
