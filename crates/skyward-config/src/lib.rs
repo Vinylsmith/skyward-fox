@@ -548,6 +548,11 @@ pub struct Device {
     /// it as a place of its own beside internal storage and a USB drive.
     #[serde(default)]
     pub card_slot: bool,
+    /// What tells the kernel the screen is unlocked, on phones whose kernel
+    /// lets no USB drive in until it is told: Android tells it as it
+    /// starts, and a recovery has to by itself. None unless named.
+    #[serde(default)]
+    pub usb_unlock: Option<Write>,
     /// Whether the recovery's `reboot` command is Skyward's, which with no
     /// target starts the system with no reason. A Samsung kernel takes no
     /// reason as a normal start and clears the one that keeps the phone
@@ -853,6 +858,10 @@ impl DeviceConfig {
         }
         if let Some(start) = cfg.display.start_brightness {
             ensure!((0.02..=1.0).contains(&start), "[display] start_brightness: {start} is not a share of the normal maximum from 0.02 to 1");
+        }
+        if let Some(unlock) = &cfg.device.usb_unlock {
+            ensure!(from_the_top(Path::new(&unlock.path)), "[device] usb_unlock: {} is not an absolute path", unlock.path);
+            ensure!(!unlock.value.is_empty(), "[device] usb_unlock: nothing to write to {}", unlock.path);
         }
         if let Some(firmware) = &cfg.firmware {
             let name = &firmware.partition;
@@ -1398,6 +1407,20 @@ mod tests {
             let cfg = DeviceConfig::parse(xiaomi).unwrap();
             assert!(!cfg.wipe.data_made_here && !cfg.wipe.careful_reset);
         }
+    }
+
+    #[test]
+    fn only_a_phone_whose_kernel_holds_usb_drives_back_is_told_the_screen_is_unlocked() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/r8q.toml")).unwrap();
+        let unlock = cfg.device.usb_unlock.expect("the S20 FE's kernel holds them back");
+        assert_eq!(unlock.path, "/sys/class/usb_notify/usb_control/usb_sl");
+        // By name: this kernel turns down the number other Samsung kernels take.
+        assert_eq!(unlock.value, "SUNNY_WORK_MODE");
+        for other in [include_str!("../../../devices/houji.toml"), include_str!("../../../devices/shennong.toml"), "[device]\ncodename = \"x\"\n"] {
+            assert_eq!(DeviceConfig::parse(other).unwrap().device.usb_unlock, None);
+        }
+        assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\nusb_unlock = { path = \"usb_sl\", value = \"0\" }\n").is_err());
+        assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\nusb_unlock = { path = \"/sys/usb_sl\", value = \"\" }\n").is_err());
     }
 
     #[test]

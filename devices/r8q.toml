@@ -39,6 +39,11 @@ download_mode = true
 # The kernel reads FAT (vfat), exFAT (Samsung's sdfat) and NTFS (the old read-only ntfs). A card Android made internal
 # storage (GPT partitions android_meta and android_expand) is encrypted with a key on the data partition and not mounted.
 card_slot = true
+# read (usb_notify.c, usb_notify_sysfs.c of this kernel, CONFIG_DISABLE_LOCKSCREEN_USB_RESTRICTION not set), not yet
+# measured: the kernel keeps a USB drive waiting until it is told the state of the lock screen, and shuts drives out once a
+# computer or charger was in the port before that. Android tells it; in the recovery nothing did. It takes these states by
+# name only (SUNNY_WORK_MODE is unlocked) and turns down the 0 that OrangeFox's r8q tree writes here for its own kernel.
+usb_unlock = { path = "/sys/class/usb_notify/usb_control/usb_sl", value = "SUNNY_WORK_MODE" }
 # measured (A2, 2026-12-11): `adb reboot` in recovery ran /system/bin/reboot, which said `reboot,shell`;
 # Samsung's kernel leaves the recovery restart reason standing for a reason it does not know, and the
 # phone came back to the recovery. Skyward's `reboot` gives no reason for no target, as its own

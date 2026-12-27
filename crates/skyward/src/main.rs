@@ -968,6 +968,16 @@ fn recovery() -> Result<()> {
             message.args,
             request.work
         ))?;
+        // Early, so that a drive in the port as the phone started is there
+        // once the pages are. Without it the recovery works but for USB
+        // drives, so a failure goes to the kernel log.
+        #[cfg(target_os = "android")]
+        if let Some(unlock) = &cfg.device.usb_unlock {
+            match skyward_sys::usb::unlock(Path::new(&unlock.path), &unlock.value) {
+                Ok(()) => skyward_sys::kmsg("the kernel is told to let USB drives in")?,
+                Err(e) => skyward_sys::kmsg(&format!("the kernel may let no USB drive in: {e:#}"))?,
+            }
+        }
         if !request.unknown.is_empty() {
             skyward_sys::kmsg(&format!("misc arguments this recovery does not know: {:?}", request.unknown))?;
         }
