@@ -27,6 +27,12 @@ fn refused(error: anyhow::Error) -> Refused {
     error.downcast().unwrap_or_else(|e| panic!("{e:#} is not a refusal"))
 }
 
+/// Where in super the block told by `id` lies.
+fn place(phone: &Fake, id: u64) -> usize {
+    let wanted = block(id);
+    phone.super_device.bytes().chunks(BLOCK as usize).position(|b| b == wanted).unwrap() * BLOCK as usize
+}
+
 fn small(version: &str, ids: &[u64], super_blocks: u64) -> Rom {
     rom(version, vec![checked("system", ids, version.as_bytes(), 4)], vec![plain("boot", &[900])], super_blocks)
 }
@@ -108,7 +114,7 @@ fn a_block_of_the_old_rom_that_went_bad_is_found_before_the_switch() {
     let (_, update) = update(&old, &new);
     let phone = Fake::new(&old);
     // A block no sample looks at.
-    let at = phone.super_device.bytes().windows(16).position(|w| w == &block(301)[..16]).unwrap();
+    let at = place(&phone, 301);
     let samples: Vec<u64> = skyward_delta::format::sampled(old.partitions[0].blocks, &old.partitions[0].holes).collect();
     assert!(!samples.contains(&300));
     phone.super_device.decay(at + 9);
@@ -120,7 +126,7 @@ fn a_block_of_the_old_rom_that_went_bad_is_found_before_the_switch() {
     assert!(phone.has(&new));
 
     // Nor is an old ROM gone back to that is no longer whole.
-    let at = phone.super_device.bytes().windows(16).position(|w| w == &block(1)[..16]).unwrap();
+    let at = place(&phone, 1);
     phone.super_device.decay(at);
     assert!(undo(&phone, &|_, _| {}).unwrap_err().to_string().contains("no longer whole"));
     assert!(phone.has(&new) && !phone.held());
