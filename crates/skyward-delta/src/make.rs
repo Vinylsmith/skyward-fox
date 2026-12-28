@@ -32,6 +32,7 @@ const ROUNDS: [usize; 4] = [256, 32, 4, 1];
 /// back and build `new` out of it and `old`. Gives its head and its name.
 pub fn make(old: &Rom, new: &Rom, to: &Path, level: i32) -> Result<(Head, Sum)> {
     ensure!(old.device == new.device, "one ROM is for {}, and the other for {}", old.device, new.device);
+    ensure!(old.version != new.version, "both ROMs call themselves {}", new.version);
     for ours in &new.other {
         ensure!(old.other.contains(ours), "the new ROM's install also does this, which an update does not:\n{ours}");
     }

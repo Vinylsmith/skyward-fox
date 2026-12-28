@@ -232,9 +232,18 @@ fn main() -> Result<()> {
                 (old.join().expect("reading a ROM does not panic"), new)
             });
             eprintln!("both ROMs read after {:.0?}", start.elapsed());
-            let (head, name) = make(&first?, &second?, &update, level)?;
-            show(name, &head);
-            ensure!(told_apart(&head), "the phone could not tell the two ROMs apart");
+            let (first, second) = (first?, second?);
+            // It has its name only once it is known to be of use.
+            let part = update.with_added_extension("part");
+            let made = make(&first, &second, &part, level).and_then(|(head, name)| {
+                show(name, &head);
+                ensure!(told_apart(&head), "the phone could not tell the two ROMs apart");
+                std::fs::rename(&part, &update).with_context(|| format!("make {}", update.display()))
+            });
+            if made.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            made?;
         }
         What::Sign { update, p256, ml_dsa, public } => sign(&update, &p256, &ml_dsa, &public)?,
         What::Keys { public } => {

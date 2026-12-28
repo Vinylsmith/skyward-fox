@@ -5,10 +5,11 @@ use crate::format::Span;
 use crate::view::{push, View};
 use crate::BLOCK;
 use anyhow::{bail, ensure, Context, Result};
-use skyward_lp::Metadata;
+use skyward_lp::{Metadata, Store};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// An image unpacked to a file, which is as long as its partition; blocks
 /// the ROM does not write read as zeros.
@@ -59,6 +60,40 @@ fn image(dir: &Path, name: &str, blocks: u64) -> Result<File> {
     Ok(file)
 }
 
+/// An image as the reader of its filesystem wants it.
+struct Device(File, u64);
+
+impl fs_core::BlockRead for Device {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        Store::read_at(&self.0, buf, offset).map_err(|e| fs_core::Error::Io(std::io::Error::other(e)))
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.1
+    }
+}
+
+/// What the ROM whose system partition is `system` calls itself, which is
+/// what the phone knows it by.
+fn calls_itself(system: &File) -> Result<String> {
+    const FILE: &str = "system/build.prop";
+    const VERSION: &str = "ro.unica.version=";
+    let size = system.metadata().context("ask for its size")?.len();
+    let device = Device(system.try_clone().context("open it again")?, size);
+    let filesystem = fs_erofs::Filesystem::open(Arc::new(device)).context("read the filesystem of the system partition")?;
+    let inode = filesystem.lookup_path(FILE).with_context(|| format!("look for {FILE}"))?;
+    ensure!(inode.size <= 1 << 20, "{FILE} is {} bytes long", inode.size);
+    let mut bytes = vec![0; inode.size as usize];
+    filesystem.read_file(&inode, 0, &mut bytes).with_context(|| format!("read {FILE}"))?;
+    let text = String::from_utf8(bytes).with_context(|| format!("{FILE} is not text"))?;
+    let mut said = text.lines().filter_map(|l| l.strip_prefix(VERSION));
+    match (said.next(), said.next()) {
+        (Some(version), None) => Ok(version.trim().to_owned()),
+        (None, _) => bail!("{FILE} has no {VERSION}"),
+        (Some(_), Some(_)) => bail!("{FILE} has {VERSION} twice"),
+    }
+}
+
 impl Rom {
     /// Read the ROM at `path`, unpacking its images into `dir`.
     pub fn open(path: &Path, dir: &Path) -> Result<Rom> {
@@ -70,7 +105,7 @@ impl Rom {
             let said = info.lines().find_map(|l| l.strip_prefix(what)?.strip_prefix('=')).map(str::trim);
             Ok(said.filter(|s| !s.is_empty()).with_context(|| format!("the ROM names no {what}"))?.to_owned())
         };
-        // The version is what the installed ROM calls itself (ro.unica.version), whatever its zip is named.
+        // The version is what the installed ROM calls itself, whatever its zip is named.
         let (device, version) = (told("device")?, told("version")?);
         let empty = skyward_lp::from_image(&whole(&mut zip, "unsparse_super_empty.img")?).context("read the ROM's empty super")?;
 
@@ -91,6 +126,12 @@ impl Rom {
                 _ => bail!("the ROM does {line:?} to super, which is not known"),
             }
         }
+
+        // The phone goes by what the system partition says. A build that takes the partition over from an earlier one
+        // has the new version beside it only.
+        let system = partitions.iter().find(|p| p.name == "system").context("the ROM has no system")?;
+        let says = calls_itself(&system.file).context("read what the installed ROM calls itself")?;
+        ensure!(says == version, "the ROM's build_info.txt says {version}, and once installed it calls itself {says}");
 
         let (mut raw, mut other) = (Vec::new(), Vec::new());
         let script = text(&mut zip, "META-INF/com/google/android/updater-script")?;
@@ -205,6 +246,22 @@ mod tests {
             ("1\n5\nnew 2,0,4\n", "another version"),
         ] {
             assert!(transfer(list, 12, &mut &data[..], &file).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_rom_is_known_by_what_its_system_partition_says() {
+        use fs_erofs::mkfs::{build_image, Node, NodeMeta};
+        let system = |prop: &str| {
+            let folder = |name: &str, node| Node::Dir { mode: 0o40755, entries: [(name.to_owned(), node)].into(), meta: NodeMeta::default(), xattrs: Vec::new() };
+            let file = Node::File { mode: 0o100600, data: prop.into(), meta: NodeMeta::default(), xattrs: Vec::new() };
+            let mut image = tempfile::tempfile().unwrap();
+            image.write_all(&build_image(folder("system", folder("build.prop", file)), 12).unwrap()).unwrap();
+            calls_itself(&image)
+        };
+        assert_eq!(system("ro.a=1\nro.unica.version=1.0.1\nro.unica.version_x=2\n").unwrap(), "1.0.1");
+        for (prop, why) in [("ro.a=1\n", "no version"), ("#ro.unica.version=1.0.1\n", "no version"), ("ro.unica.version=1\nro.unica.version=2\n", "two")] {
+            assert!(system(prop).is_err(), "{why}");
         }
     }
 

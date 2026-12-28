@@ -2676,6 +2676,8 @@ dependencies = [
  "hex",
  "ml-dsa",
  "p256",
+ "rust-fs-core",
+ "rust-fs-erofs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
