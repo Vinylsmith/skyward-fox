@@ -155,42 +155,49 @@ pub struct UpdateKey {
 }
 
 /// Releases of Skyward for one phone, in a repository of their own on
-/// GitHub, each tagged with a prefix and its date, such as r8q-2026.12.24,
-/// and holding `skyward-<tag>.zip`, the image alone in it.
+/// GitHub, each tagged with a prefix and its name, such as r8q-1.0.0, and
+/// holding `skyward-<tag>.zip`, the image alone in it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Releases {
     /// The repository, as `owner/name`.
     pub repository: String,
-    /// What a release's tag has before its date.
+    /// What a release's tag has before its name.
     pub tag: String,
 }
 
-/// The date a release is named by, such as 2026.12.24, and the count of a
-/// further one on that day, such as 2026.12.24-2: ordered as they came out.
+/// What a release is called: its version, such as 1.0.0, or, before there
+/// were any, its date, such as 2026.12.24, and the count of a further one on
+/// that day, such as 2026.12.24-2. Ordered as they came out: every version
+/// after every date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ReleaseDate {
-    year: u16,
-    month: u8,
-    day: u8,
-    again: u8,
+pub enum ReleaseName {
+    Dated { year: u16, month: u16, day: u16, again: u16 },
+    Numbered { major: u16, minor: u16, patch: u16 },
 }
 
-impl std::str::FromStr for ReleaseDate {
+impl std::str::FromStr for ReleaseName {
     type Err = anyhow::Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        let read = || -> Option<ReleaseDate> {
-            let digits = |s: &str, len: usize| (s.len() == len && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u16>().ok()).flatten();
+        let digits = |s: &str, len: usize| (s.len() == len && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u16>().ok()).flatten();
+        let three = |s: &str, read: &dyn Fn(usize, &str) -> Option<u16>| -> Option<[u16; 3]> {
+            let parts: Vec<_> = s.split('.').enumerate().map(|(i, part)| read(i, part)).collect::<Option<_>>()?;
+            parts.try_into().ok()
+        };
+        let number = |_, s: &str| digits(s, s.len().clamp(1, 3)).filter(|_| s == "0" || !s.starts_with('0'));
+        let read = || -> Option<ReleaseName> {
+            if let Some([major, minor, patch]) = three(text, &number) {
+                return Some(ReleaseName::Numbered { major, minor, patch });
+            }
             let (date, again) = match text.split_once('-') {
                 Some((date, again)) => (date, digits(again, again.len().min(2)).filter(|n| *n >= 2 && !again.starts_with('0'))?),
                 None => (text, 1),
             };
-            let mut parts = date.split('.');
-            let (year, month, day) = (digits(parts.next()?, 4)?, digits(parts.next()?, 2)?, digits(parts.next()?, 2)?);
-            let whole = parts.next().is_none() && (1..=12).contains(&month) && (1..=31).contains(&day);
-            whole.then_some(ReleaseDate { year, month: month as u8, day: day as u8, again: again as u8 })
+            let [year, month, day] = three(date, &|i, s| digits(s, [4, 2, 2].get(i).copied()?))?;
+            let whole = (1..=12).contains(&month) && (1..=31).contains(&day);
+            whole.then_some(ReleaseName::Dated { year, month, day, again })
         };
-        read().with_context(|| format!("{text:?} is no release's date, such as 2026.12.24 or 2026.12.24-2"))
+        read().with_context(|| format!("{text:?} is no release's name, such as 1.0.0, 2026.12.24 or 2026.12.24-2"))
     }
 }
 
@@ -1365,12 +1372,12 @@ mod tests {
     }
 
     #[test]
-    fn a_release_is_ordered_by_its_date_and_its_count_that_day() {
-        let date = |s: &str| s.parse::<ReleaseDate>().unwrap();
-        let sorted = ["2026.09.30", "2026.12.09", "2026.12.09-2", "2026.12.09-10", "2026.12.10", "2027.01.01"];
-        assert!(sorted.windows(2).all(|w| date(w[0]) < date(w[1])));
-        for other in ["", "0.6.1", "2026.12", "2026.12.9", "2026.13.01", "2026.12.00", "2026.12.24-1", "2026.12.24-", "2026.12.24-02", "2026.12.24-100", "2026.12.24.1", "2026.12.24-rc", "+026.12.24"] {
-            assert!(other.parse::<ReleaseDate>().is_err(), "{other}");
+    fn a_release_is_ordered_by_its_date_and_then_by_its_version() {
+        let name = |s: &str| s.parse::<ReleaseName>().unwrap();
+        let sorted = ["2026.09.30", "2026.12.09", "2026.12.09-2", "2026.12.09-10", "2026.12.10", "2027.01.01", "0.6.1", "1.0.0", "1.0.9", "1.0.10", "1.2.0", "1.10.0", "2.0.0"];
+        assert!(sorted.windows(2).all(|w| name(w[0]) < name(w[1])));
+        for other in ["", "1.0", "1.0.0.0", "1.0.0-2", "1..0", "01.0.0", "1.00.0", "1.0.1000", "v1.0.0", "1.0.x", "2026.12", "2026.12.9", "2026.13.01", "2026.12.00", "2026.12.24-1", "2026.12.24-", "2026.12.24-02", "2026.12.24-100", "2026.12.24.1", "2026.12.24-rc", "+026.12.24"] {
+            assert!(other.parse::<ReleaseName>().is_err(), "{other}");
         }
     }
 

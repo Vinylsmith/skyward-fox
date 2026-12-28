@@ -111,8 +111,8 @@ enum Cmd {
         /// held, and nothing that writes started, to bring a port up.
         #[arg(long)]
         read_only: bool,
-        /// The date the image is released on, such as 2026.12.24, or
-        /// 2026.12.24-2 for a second that day: what its update page
+        /// The version the image is released as, such as 1.0.0 (or a date,
+        /// such as 2026.12.24, as the first ones had): what its update page
         /// compares the phone's own releases with. Asked for where the
         /// device configuration names them, and only there.
         #[arg(long)]
@@ -257,11 +257,11 @@ fn main() -> Result<()> {
                 rd.replace(paths::RECOVERY_FSTAB, read(table)?)?;
             }
             match (&device.releases, &release) {
-                (Some(_), Some(date)) => {
-                    date.parse::<skyward_config::ReleaseDate>()?;
-                    rd.add(paths::RELEASE, 0o644, format!("{date}\n").into_bytes())?;
+                (Some(_), Some(name)) => {
+                    name.parse::<skyward_config::ReleaseName>()?;
+                    rd.add(paths::RELEASE, 0o644, format!("{name}\n").into_bytes())?;
                 }
-                (Some(_), None) => anyhow::bail!("{} has releases of its own: name this one's date with --release", config.display()),
+                (Some(_), None) => anyhow::bail!("{} has releases of its own: name this one with --release", config.display()),
                 (None, Some(_)) => anyhow::bail!("{} has no releases of its own, and --release names one", config.display()),
                 (None, None) => {}
             }

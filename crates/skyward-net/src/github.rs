@@ -3,7 +3,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
-use skyward_config::{ReleaseDate, Releases};
+use skyward_config::{ReleaseName, Releases};
 
 /// Where GitHub answers which release of Skyward is the newest.
 pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
@@ -118,23 +118,23 @@ fn build(a: Asset) -> Result<Build> {
 }
 
 /// The newest of a phone's own releases among those `answer`, GitHub's
-/// list of its repository's, tells of: the one with the latest date in its
+/// list of its repository's, tells of: the one with the latest name in its
 /// tag, whichever was published last. Drafts, prereleases and tags of
 /// another form are passed over.
 pub fn newest_dated(answer: &str, dated: &Dated) -> Result<Newest> {
-    let this: ReleaseDate = dated.running.parse().context("read the release this build is")?;
+    let this: ReleaseName = dated.running.parse().context("read the release this build is")?;
     let listed: Vec<Release> = serde_json::from_str(answer).context("read GitHub's answer")?;
-    let day = |r: &Release| r.tag_name.strip_prefix(&dated.releases.tag).and_then(|date| Some((date.parse::<ReleaseDate>().ok()?, date.to_string())));
-    let ((date, version), release) = listed
+    let name = |r: &Release| r.tag_name.strip_prefix(&dated.releases.tag).and_then(|name| Some((name.parse::<ReleaseName>().ok()?, name.to_string())));
+    let ((latest, version), release) = listed
         .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(|r| Some((day(&r)?, r)))
-        .max_by_key(|((date, _), _)| *date)
-        .with_context(|| format!("{} has no release tagged {}<date>", dated.releases.repository, dated.releases.tag))?;
+        .filter_map(|r| Some((name(&r)?, r)))
+        .max_by_key(|((name, _), _)| *name)
+        .with_context(|| format!("{} has no release tagged {}<name>", dated.releases.repository, dated.releases.tag))?;
     // The whole name, so that a release's read-only image is never it.
     let name = format!("skyward-{}.zip", release.tag_name);
     let build = release.assets.into_iter().find(|a| a.name == name).map(build).transpose()?;
-    Ok(Newest { version, newer: date > this, build })
+    Ok(Newest { version, newer: latest > this, build })
 }
 
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
@@ -307,9 +307,18 @@ mod tests {
         assert!(!newest_dated(&list, &running("2026.12.24-2")).unwrap().newer, "the same release");
         assert!(!newest_dated(&list, &running("2027.01.02")).unwrap().newer, "never back to an older one");
         assert!(newest_dated(&listed(&["v0.6.1"]), &running("2026.12.24")).is_err(), "none of the phone's own");
-        assert!(newest_dated(&list, &running("0.6.1")).is_err());
+        assert!(newest_dated(&list, &running("nightly")).is_err());
         assert_eq!(asked_at(Some(&running("2026.12.24"))), "https://api.github.com/repos/YatogamiRaito/skyward/releases?per_page=30");
         assert_eq!(asked_at(None), LATEST);
+    }
+
+    #[test]
+    fn a_numbered_release_is_newer_than_every_dated_one() {
+        let list = listed(&["r8q-2027.01.10", "r8q-1.2.0", "r8q-1.10.0", "r8q-1.9.3", "r8q-1.11", "r8q-1.12.0-1"]);
+        let n = newest_dated(&list, &running("2027.01.10")).unwrap();
+        assert_eq!((n.version.as_str(), n.newer, n.build.unwrap().name.as_str()), ("1.10.0", true, "skyward-r8q-1.10.0.zip"));
+        assert!(!newest_dated(&list, &running("1.10.0")).unwrap().newer);
+        assert!(!newest_dated(&listed(&["r8q-2027.01.10"]), &running("1.0.0")).unwrap().newer, "never back to a dated one");
     }
 
     #[test]
