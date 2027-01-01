@@ -284,14 +284,12 @@ fn main() -> Result<()> {
             // one. update_engine refuses a package built before the recovery
             // itself unless both of the last two are set; the recovery checks
             // packages against the installed system instead.
-            let stock_props = &rd
-                .find(paths::PROP_DEFAULT)
-                .with_context(|| format!("{} is not in the ramdisk", paths::PROP_DEFAULT))?
-                .data;
-            let mut props = without(stock_props, &BUILD_VERSION);
-            props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
-            rd.replace(paths::PROP_DEFAULT, props)?;
-            img.ramdisk = rd.encode_as(compression)?;
+            let stock_props = rd.find(paths::PROP_DEFAULT).map(|e| e.data.as_slice()).unwrap_or(b"");
+			let mut props = without(stock_props, &BUILD_VERSION);
+			props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
+			rd.entries.retain(|e| e.name != paths::PROP_DEFAULT);
+			rd.add(paths::PROP_DEFAULT, 0o644, props)?;
+			img.ramdisk = rd.encode_as(compression)?;
             let bytes = img.to_bytes()?;
             // The bootloader holds the rollback index of each partition
             // against the one stored on the phone: the stock recovery set
