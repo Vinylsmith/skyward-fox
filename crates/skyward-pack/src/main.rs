@@ -204,11 +204,6 @@ fn main() -> Result<()> {
             // phone's own kernel is known to unpack.
             let compression = Compression::of(&img.ramdisk);
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
-            // A stock recovery ramdisk has no third-party tree; refuse to build
-            // on top of another custom recovery.
-            if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
-                anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
-            }
             let device = skyward_config::DeviceConfig::load(&config)?;
             // A stock policy that keeps the recovery's own domain from what
             // Skyward does has that domain made permissive, and only that.
@@ -221,7 +216,8 @@ fn main() -> Result<()> {
                 rd.replace(paths::SEPOLICY, patched)?;
                 println!("permissive in {}: {}", paths::SEPOLICY, device.selinux.permissive.join(", "));
             }
-            rd.replace(paths::RECOVERY, read(&binary)?)?;
+            rd.entries.retain(|e| e.name != paths::RECOVERY);
+			rd.add(paths::RECOVERY, 0o755, read(&binary)?)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
             // until it points here; the recovery binary is each of them.
